@@ -786,7 +786,13 @@ impl SyncController {
                     if !allowed.iter().any(|p| ip.starts_with(p)) {
                         continue;
                     }
+                    // On Windows (Winsock2), accepted sockets inherit the listener's non-blocking mode.
+                    // Restore blocking mode before configuring timeouts, reading frames, or cloning.
+                    if conn.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     let _ = conn.set_read_timeout(Some(Duration::from_secs(8)));
+                    let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
                     let _ = conn.set_nodelay(true);
                     let Ok((meta, _)) = recv_frame_json(&mut conn) else {
                         continue;
@@ -1002,7 +1008,11 @@ impl SyncController {
                 let Ok(mut sock) = TcpStream::connect_timeout(&addr, Duration::from_millis(2500)) else {
                     continue;
                 };
+                if sock.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
                 let _ = sock.set_nodelay(true);
                 if send_frame_json(&mut sock, &serde_json::json!({"type":"auth","token":cfg_now.sync_token}), &[]).is_err() {
                     continue;
@@ -1352,6 +1362,8 @@ print('INTEROP_PASS')"
         assert_eq!(pong_reply["type"], "pong");
         assert_eq!(pong_reply["mic_active"], false);
 
+        // Brief idle gap ensures Host accepted socket stays in blocking mode (Winsock2 regression check)
+        std::thread::sleep(Duration::from_millis(30));
         send_frame_json(
             &mut raw_cli,
             &serde_json::json!({"type":"v6_sync","ipv6":"","force":false}),
@@ -1514,6 +1526,7 @@ print('INTEROP_PASS')"
         assert_eq!(static_cli.resolve_client_mic_target_ip(), "10.126.127.1");
 
         // 8. Per-generation stop flag stays permanently true after restart() and host reclaims port
+        client_ctrl.stop_all();
         let gen1_stop = Arc::clone(&host_ctrl.current_stop.lock().unwrap());
         assert!(!gen1_stop.load(Ordering::Relaxed));
         host_ctrl.restart(host_cfg);
@@ -1533,7 +1546,6 @@ print('INTEROP_PASS')"
             "restarted host must not falsely enter external sync mode"
         );
 
-        client_ctrl.stop_all();
         host_ctrl.stop_all();
         std::thread::sleep(Duration::from_millis(150));
         let _ = std::fs::remove_file(&apollo_log);

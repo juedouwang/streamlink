@@ -1,0 +1,67 @@
+name: Build and Release StreamLink
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies & build dist
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Build standalone Release binary
+        working-directory: src-tauri
+        run: cargo build --release
+
+      - name: Package & self-test StreamLink.exe
+        run: |
+          Copy-Item "src-tauri\target\release\streamlink.exe" "StreamLink.exe" -Force
+          .\StreamLink.exe --self-test
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamLink-Windows-x64
+          path: StreamLink.exe
+
+      - name: Publish Release Asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "nightly-$(Get-Date -Format 'yyyyMMdd')" }
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag StreamLink.exe --clobber
+          } else {
+            gh release create $tag StreamLink.exe --title "StreamLink $tag" --generate-notes
+          }

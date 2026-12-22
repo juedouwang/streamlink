@@ -1,6 +1,8 @@
 # StreamLink
 
 > 把 **Apollo + Moonlight + WireGuard (IPv6) + EasyTier (IPv4/公共引导) + 原生剪贴板/虚拟麦** 打包成一个零 Python 依赖的独立 Windows 桌面软件。
+>
+> **直接下载安装即用**：前往 [GitHub Releases 最新版](https://github.com/juedouwang/streamlink/releases/latest) 下载 `StreamLink.exe`（约 7 MB，绿色单文件，无需 Python 环境）。
 
 ## 使用方法（两步开箱即用）
 

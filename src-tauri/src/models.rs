@@ -2,9 +2,54 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const DEFAULT_PUBLIC_ET_PEERS: &[&str] = &[
-    "tcp://public.easytier.top:11010",
-    "tcp://public.easytier.cn:11010",
+    "tcp://easytier.weiai.org.cn:11010",
+    "tcp://225284.xyz:11010",
+    "tcp://sh.akkio.cc:33355",
+    "tcp://hk.akkio.cc:33355",
 ];
+
+pub const DEFAULT_ET_DIRECT_DOMAINS: &[&str] = &[
+    "weiai.org.cn",
+    "225284.xyz",
+    "akkio.cc",
+    "easytier.cn",
+    "easytier.top",
+];
+
+pub fn is_deprecated_public_et_peer(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.contains("public.easytier.top")
+        || lower.contains("public.easytier.cn")
+        || lower.contains("easytier.gd.nkbpal.cn")
+}
+
+/// Remove retired/NXDOMAIN public EasyTier bootstrap peers while preserving any custom peers,
+/// replacing retired public entries with the current verified `DEFAULT_PUBLIC_ET_PEERS`.
+pub fn migrate_et_peers(peers: Vec<String>) -> Vec<String> {
+    let mut had_deprecated = false;
+    let mut kept: Vec<String> = Vec::new();
+    for p in peers {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_deprecated_public_et_peer(trimmed) {
+            had_deprecated = true;
+            continue;
+        }
+        if !kept.iter().any(|x| x == trimmed) {
+            kept.push(trimmed.to_string());
+        }
+    }
+    if had_deprecated {
+        for def in DEFAULT_PUBLIC_ET_PEERS {
+            if !kept.iter().any(|x| x == *def) {
+                kept.push((*def).to_string());
+            }
+        }
+    }
+    kept
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -207,7 +252,8 @@ pub fn config_file_path() -> PathBuf {
 pub fn load_config() -> AppConfig {
     let path = config_file_path();
     if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            cfg.custom_et_peers = migrate_et_peers(cfg.custom_et_peers);
             return cfg;
         }
     }
@@ -219,4 +265,61 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating config dir: {e}"))?;
     let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("Serialize config error: {e}"))?;
     std::fs::write(config_file_path(), json).map_err(|e| format!("Write config error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_et_peers_and_direct_domains_match() {
+        assert!(!DEFAULT_PUBLIC_ET_PEERS.is_empty());
+        for peer in DEFAULT_PUBLIC_ET_PEERS {
+            assert!(
+                !is_deprecated_public_et_peer(peer),
+                "default peer must not be deprecated: {peer}"
+            );
+            let host_port = peer
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(peer);
+            let host = host_port.split(':').next().unwrap_or("");
+            assert!(
+                DEFAULT_ET_DIRECT_DOMAINS
+                    .iter()
+                    .any(|dom| host == *dom || host.ends_with(&format!(".{dom}"))),
+                "peer host {host} must be covered by DEFAULT_ET_DIRECT_DOMAINS"
+            );
+        }
+    }
+
+    #[test]
+    fn test_migrate_et_peers() {
+        let migrated = migrate_et_peers(vec![
+            "tcp://public.easytier.top:11010".to_string(),
+            "tcp://public.easytier.cn:11010".to_string(),
+        ]);
+        assert_eq!(
+            migrated,
+            DEFAULT_PUBLIC_ET_PEERS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
+
+        let mixed = migrate_et_peers(vec![
+            "tcp://my-selfhosted.example:11010".to_string(),
+            "tcp://public.easytier.top:11010".to_string(),
+        ]);
+        assert_eq!(mixed[0], "tcp://my-selfhosted.example:11010");
+        assert!(mixed.contains(&DEFAULT_PUBLIC_ET_PEERS[0].to_string()));
+        assert!(!mixed.iter().any(|p| p.contains("public.easytier.top")));
+
+        // Direct mode (empty) stays empty
+        assert!(migrate_et_peers(Vec::new()).is_empty());
+
+        // Custom-only peers stay untouched
+        let custom = migrate_et_peers(vec!["tcp://custom.example:11010".to_string()]);
+        assert_eq!(custom, vec!["tcp://custom.example:11010".to_string()]);
+    }
 }

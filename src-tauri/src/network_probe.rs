@@ -1,5 +1,8 @@
-use crate::link_code::{generate_wg_keypair, is_global_ip};
-use crate::models::{AppConfig, EnvProbeReport, InstalledApps, DEFAULT_PUBLIC_ET_PEERS};
+use crate::link_code::is_global_ip;
+use crate::models::{
+    migrate_et_peers, AppConfig, EnvProbeReport, InstalledApps, DEFAULT_ET_DIRECT_DOMAINS,
+    DEFAULT_PUBLIC_ET_PEERS,
+};
 use crate::win32_media::is_admin;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -11,6 +14,22 @@ use std::time::Duration;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const IPV4_ECHO_URLS: &[&str] = &[
+    "https://ip.3322.net",
+    "https://myip.ipip.net/s",
+    "https://ipv4.icanhazip.com",
+    "https://api4.ipify.org",
+    "https://v4.ident.me",
+];
+
+pub const IPV6_ECHO_URLS: &[&str] = &[
+    "https://ipv6.icanhazip.com",
+    "https://api6.ipify.org",
+    "https://v6.ident.me",
+    "https://api-ipv6.ip.sb/ip",
+    "https://speed.neu6.edu.cn/getIP.php",
+];
 
 pub fn get_outbound_global_ipv6(probe_target: &str) -> Option<String> {
     let target = if probe_target.trim().is_empty() {
@@ -47,6 +66,80 @@ pub fn tcp_reachable(host: &str, port: u16, timeout_ms: u64) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
 }
 
+fn extract_line_ms_values(line: &str) -> Vec<u32> {
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut vals = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("ms") {
+        let idx = search_from + rel;
+        search_from = idx + 2;
+        if let Some(next_ch) = lower[idx + 2..].chars().next() {
+            if next_ch.is_ascii_alphanumeric() {
+                continue;
+            }
+        }
+        let mut end = idx;
+        while end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+            end -= 1;
+        }
+        let mut start = end;
+        let mut seen_dot = false;
+        while start > 0 {
+            let b = bytes[start - 1];
+            if b.is_ascii_digit() {
+                start -= 1;
+            } else if b == b'.' && !seen_dot && start < end {
+                seen_dot = true;
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if start == end || bytes[start] == b'.' {
+            continue;
+        }
+        let num_str = &lower[start..end];
+        let mut op_pos = start;
+        while op_pos > 0 && (bytes[op_pos - 1] == b' ' || bytes[op_pos - 1] == b'\t') {
+            op_pos -= 1;
+        }
+        if op_pos == 0 || (bytes[op_pos - 1] != b'=' && bytes[op_pos - 1] != b'<') {
+            continue;
+        }
+        if let Ok(v) = num_str.parse::<f64>() {
+            if v.is_finite() && v >= 0.0 {
+                vals.push(v.round() as u32);
+            }
+        }
+    }
+    vals
+}
+
+pub(crate) fn parse_ping_rtt_ms(text: &str) -> Option<u32> {
+    let mut summary_avg: Option<u32> = None;
+    let mut reply_vals: Vec<u32> = Vec::new();
+    for line in text.lines() {
+        let vals = extract_line_ms_values(line);
+        if vals.len() >= 2 {
+            // Summary line: "Minimum = Xms, Maximum = Yms, Average = Zms"
+            // or Chinese: "最短 = Xms，最长 = Yms，平均 = Zms" (last value is Average).
+            summary_avg = vals.last().copied();
+        } else if let Some(&v) = vals.first() {
+            reply_vals.push(v);
+        }
+    }
+    if summary_avg.is_some() {
+        return summary_avg;
+    }
+    if reply_vals.is_empty() {
+        None
+    } else {
+        let sum: u64 = reply_vals.iter().map(|&v| v as u64).sum();
+        Some(((sum + (reply_vals.len() as u64 / 2)) / reply_vals.len() as u64) as u32)
+    }
+}
+
 pub fn ping_rtt_ms(ip: &str, count: u32, timeout_ms: u32) -> Option<u32> {
     let out = Command::new("ping")
         .args(["-n", &count.to_string(), "-w", &timeout_ms.to_string(), ip])
@@ -57,26 +150,7 @@ pub fn ping_rtt_ms(ip: &str, count: u32, timeout_ms: u32) -> Option<u32> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    // Look for last summary ms or first reply ms (works on Chinese/English Windows)
-    let mut last_ms: Option<u32> = None;
-    for line in text.lines() {
-        let lower = line.to_lowercase();
-        if let Some(idx) = lower.rfind("ms") {
-            let prefix = &line[..idx];
-            let digits: String = prefix
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            if let Ok(v) = digits.parse::<u32>() {
-                last_ms = Some(v);
-            }
-        }
-    }
-    Some(last_ms.unwrap_or(1))
+    parse_ping_rtt_ms(&text)
 }
 
 pub fn get_runtime_wg_endpoint(wg_exe: &str, iface: &str, peer_pubkey: &str) -> Option<String> {
@@ -207,15 +281,17 @@ pub fn has_clash_conflict() -> bool {
     let merge = std::fs::read_to_string(dir.join("Merge.yaml")).unwrap_or_default();
     let script = std::fs::read_to_string(dir.join("Script.js")).unwrap_or_default();
     let merge_ok = merge.contains("198.18.0.0/16") && merge.contains("route-address");
-    let script_ok = script.contains("10.126.127.0/24") && script.contains("10.126.126.0/24");
+    let script_ok = script.contains("10.126.127.0/24")
+        && script.contains("10.126.126.0/24")
+        && DEFAULT_ET_DIRECT_DOMAINS.iter().all(|d| script.contains(d));
     !(merge_ok && script_ok)
 }
 
 pub fn fetch_direct_public_ip(is_v6: bool) -> String {
     let urls: &[&str] = if is_v6 {
-        &["https://6.ipw.cn", "http://v6.ident.me"]
+        IPV6_ECHO_URLS
     } else {
-        &["http://ip.3322.net", "http://4.ipw.cn"]
+        IPV4_ECHO_URLS
     };
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         return String::new();
@@ -230,6 +306,9 @@ pub fn fetch_direct_public_ip(is_v6: bool) -> String {
         };
         for u in urls {
             if let Ok(resp) = client.get(*u).send().await {
+                if !resp.status().is_success() {
+                    continue;
+                }
                 if let Ok(txt) = resp.text().await {
                     let candidate = txt.trim();
                     if let Ok(addr) = candidate.parse::<IpAddr>() {
@@ -268,17 +347,72 @@ fn find_existing_easytier_toml() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+fn unquote_toml_value(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    s.trim_matches('\'').to_string()
+}
+
 fn extract_toml_field(raw: &str, key: &str) -> String {
     for line in raw.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix(key) {
             let rest = rest.trim_start();
             if let Some(rhs) = rest.strip_prefix('=') {
-                return rhs.trim().trim_matches('"').trim_matches('\'').to_string();
+                return unquote_toml_value(rhs);
             }
         }
     }
     String::new()
+}
+
+fn extract_easytier_peer_uris(raw: &str) -> Vec<String> {
+    let mut peers = Vec::new();
+    let mut in_peer_section = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') {
+            in_peer_section = t == "[[peer]]";
+            continue;
+        }
+        if in_peer_section {
+            if let Some(rest) = t.strip_prefix("uri") {
+                let rest = rest.trim_start();
+                if let Some(rhs) = rest.strip_prefix('=') {
+                    let uri = unquote_toml_value(rhs);
+                    if !uri.is_empty() {
+                        peers.push(uri);
+                    }
+                }
+            }
+        }
+    }
+    migrate_et_peers(peers)
 }
 
 fn extract_ini_field(raw: &str, key: &str) -> String {
@@ -366,7 +500,10 @@ pub fn detect_existing_config_readonly() -> Option<(String, AppConfig)> {
             if !sec.is_empty() {
                 cfg.et_network_secret = sec;
             }
-            if raw.contains("public.easytier") {
+            let migrated_peers = extract_easytier_peer_uris(&raw);
+            if !migrated_peers.is_empty() {
+                cfg.custom_et_peers = migrated_peers;
+            } else {
                 cfg.custom_et_peers = DEFAULT_PUBLIC_ET_PEERS.iter().map(|s| s.to_string()).collect();
             }
         }
@@ -374,10 +511,6 @@ pub fn detect_existing_config_readonly() -> Option<(String, AppConfig)> {
 
     if cfg.mode == "unconfigured" {
         return None;
-    }
-    if cfg.mode == "host" && cfg.host_ipv4_fallback.is_empty() {
-        // Defer live public IP detection to probe step
-        let _ = generate_wg_keypair;
     }
     let role = cfg.mode.clone();
     Some((role, cfg))
@@ -398,8 +531,7 @@ pub fn probe_environment(cfg: &AppConfig) -> EnvProbeReport {
     let has_public_ipv4 = !pub_v4.is_empty() && pub_v4 == local_v4;
     let has_v6 = !pub_v6.is_empty() || !local_v6.is_empty();
 
-    let (_, wave_ins) = crate::win32_media::list_wave_devices();
-    let (wave_outs, _) = crate::win32_media::list_wave_devices();
+    let (wave_outs, wave_ins) = crate::win32_media::list_wave_devices();
     let has_vbcable = wave_outs
         .iter()
         .chain(wave_ins.iter())
@@ -463,6 +595,125 @@ pub fn probe_environment(cfg: &AppConfig) -> EnvProbeReport {
         clash_conflict: has_clash_conflict(),
         can_adopt_existing: can_adopt,
         existing_role_hint: role_hint,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ping_rtt_ms_english_and_chinese() {
+        let en_multi = "\
+Pinging 10.126.127.1 with 32 bytes of data:
+Reply from 10.126.127.1: bytes=32 time=12ms TTL=128
+Reply from 10.126.127.1: bytes=32 time=14ms TTL=128
+
+Ping statistics for 10.126.127.1:
+    Packets: Sent = 2, Received = 2, Lost = 0 (0% loss),
+Approximate round trip times in milli-seconds:
+    Minimum = 12ms, Maximum = 14ms, Average = 13ms
+";
+        assert_eq!(parse_ping_rtt_ms(en_multi), Some(13));
+
+        let en_sub_ms = "\
+Pinging 10.126.127.1 with 32 bytes of data:
+Reply from 10.126.127.1: bytes=32 time<1ms TTL=128
+Reply from 10.126.127.1: bytes=32 time<1ms TTL=128
+
+Ping statistics for 10.126.127.1:
+    Packets: Sent = 2, Received = 2, Lost = 0 (0% loss),
+Approximate round trip times in milli-seconds:
+    Minimum = 0ms, Maximum = 0ms, Average = 0ms
+";
+        assert_eq!(parse_ping_rtt_ms(en_sub_ms), Some(0));
+        assert_eq!(
+            parse_ping_rtt_ms("Reply from 10.126.127.1: bytes=32 time<1ms TTL=128"),
+            Some(1)
+        );
+
+        let zh_multi = "\
+正在 Ping 10.126.127.1 具有 32 字节的数据:
+来自 10.126.127.1 的回复: 字节=32 时间=12ms TTL=128
+来自 10.126.127.1 的回复: 字节=32 时间=14ms TTL=128
+
+10.126.127.1 的 Ping 统计信息:
+    数据包: 已发送 = 2，已接收 = 2，丢失 = 0 (0% 丢失)，
+往返行程的估计时间(以毫秒为单位):
+    最短 = 12ms，最长 = 14ms，平均 = 13ms
+";
+        assert_eq!(parse_ping_rtt_ms(zh_multi), Some(13));
+
+        let zh_sub_ms_single = "来自 10.126.127.1 的回复: 字节=32 时间<1ms TTL=128";
+        assert_eq!(parse_ping_rtt_ms(zh_sub_ms_single), Some(1));
+
+        // Simulate GBK bytes decoded via String::from_utf8_lossy on Chinese Windows
+        let gbk_lossy = "\u{FFFD}\u{FFFD} 10.126.127.1 \u{FFFD}\u{FFFD}: \u{FFFD}=32 \u{FFFD}<1ms TTL=128\n\
+                         \u{FFFD} = 0ms\u{FFFD}\u{FFFD} = 0ms\u{FFFD}\u{FFFD} = 0ms\n";
+        assert_eq!(parse_ping_rtt_ms(gbk_lossy), Some(0));
+
+        // Unreachable / 100% loss must return None (even if Windows ping.exe exits 0)
+        let unreachable = "\
+Pinging 10.126.127.1 with 32 bytes of data:
+Reply from 192.168.1.1: Destination host unreachable.
+Request timed out.
+
+Ping statistics for 10.126.127.1:
+    Packets: Sent = 2, Received = 0, Lost = 2 (100% loss),
+";
+        assert_eq!(parse_ping_rtt_ms(unreachable), None);
+        assert_eq!(
+            parse_ping_rtt_ms("Pinging host12ms.local with 32 bytes of data:"),
+            None
+        );
+        assert_eq!(
+            parse_ping_rtt_ms("Reply from 10.126.127.1: bytes=32 time = 15 ms TTL=128"),
+            Some(15)
+        );
+    }
+
+    #[test]
+    fn test_extract_easytier_peer_uris_migrates_dead_public_peers() {
+        let legacy_toml = r#"
+hostname = "Old \"PC\""
+ipv4 = "10.126.126.1/24"
+
+[network_identity]
+network_name = "sl-legacy"
+network_secret = "sec\\123"
+
+[[peer]]
+uri = "tcp://public.easytier.top:11010"
+
+[[peer]]
+uri = "tcp://public.easytier.cn:11010"
+
+[[peer]]
+uri = "tcp://my-custom.node:11010"
+
+[flags]
+dev_name = "easytier0"
+"#;
+        assert_eq!(extract_toml_field(legacy_toml, "network_name"), "sl-legacy");
+        assert_eq!(extract_toml_field(legacy_toml, "network_secret"), r"sec\123");
+        assert_eq!(extract_toml_field(legacy_toml, "hostname"), r#"Old "PC""#);
+
+        let peers = extract_easytier_peer_uris(legacy_toml);
+        assert_eq!(peers[0], "tcp://my-custom.node:11010");
+        assert!(!peers.iter().any(|p| p.contains("public.easytier.")));
+        for def in DEFAULT_PUBLIC_ET_PEERS {
+            assert!(peers.iter().any(|p| p == def), "missing default peer {def}");
+        }
+    }
+
+    #[test]
+    fn test_echo_urls_exclude_dead_ipw() {
+        assert!(!IPV4_ECHO_URLS.is_empty());
+        assert!(!IPV6_ECHO_URLS.is_empty());
+        for u in IPV4_ECHO_URLS.iter().chain(IPV6_ECHO_URLS.iter()) {
+            assert!(u.starts_with("https://"), "echo url should be HTTPS: {u}");
+            assert!(!u.contains("ipw.cn"), "dead ipw.cn must not be used: {u}");
+        }
     }
 }
 

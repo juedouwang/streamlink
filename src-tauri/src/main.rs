@@ -11,15 +11,20 @@ mod win32_media;
 use link_code::{decode_link_code, is_ipv4_endpoint, persist_wg_conf_endpoint};
 use models::{
     load_config, save_config, AppConfig, AppStateSnapshot, ClientSetupOptions, EnvProbeReport,
-    HostSetupOptions, LinkCodePayload,
+    HostSetupOptions, LinkCodePayload, RuntimeTelemetry, DEFAULT_PUBLIC_ET_PEERS,
 };
 use network_probe::{detect_existing_config_readonly, probe_environment};
 use provisioner::{
     apply_apollo_display_mode_elevated, apply_auto_start_elevated, launch_moonlight_desktop,
-    open_browser_url, patch_local_clash_verge, prepare_host_config, run_client_setup_pipeline,
-    run_host_setup_pipeline,
+    open_browser_url, patch_local_clash_verge, prepare_host_config, reapply_host_tunnels_elevated,
+    run_client_setup_pipeline, run_host_setup_pipeline,
 };
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use sync_engine::SyncController;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -28,6 +33,55 @@ use tauri::{Emitter, Manager, State};
 struct SharedState {
     sync: Arc<SyncController>,
     probe_cache: std::sync::Mutex<EnvProbeReport>,
+}
+
+fn resolve_preferred_host_ip(runtime: &RuntimeTelemetry, probe: &EnvProbeReport) -> &'static str {
+    if runtime.rtt_127_ms.is_some() {
+        return "10.126.127.1";
+    }
+    if runtime.rtt_126_ms.is_some() {
+        return "10.126.126.1";
+    }
+    if probe.rtt_127_ms.is_some() {
+        return "10.126.127.1";
+    }
+    if probe.rtt_126_ms.is_some() {
+        return "10.126.126.1";
+    }
+    let ctrl_ip = runtime
+        .active_control_host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if ctrl_ip == "10.126.127.1" {
+        return "10.126.127.1";
+    }
+    if ctrl_ip == "10.126.126.1" {
+        return "10.126.126.1";
+    }
+    "10.126.127.1"
+}
+
+fn find_cli_arg_value(args: &[String], flag: &str) -> Option<Result<String, String>> {
+    let prefix = format!("{flag}=");
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return match args.get(i + 1) {
+                Some(v) if !v.is_empty() && !v.starts_with("--") => Ok(v.clone()),
+                _ => Err(format!("Missing value for {flag}")),
+            }
+            .into();
+        }
+        if let Some(val) = args[i].strip_prefix(&prefix) {
+            return if val.is_empty() {
+                Some(Err(format!("Missing value for {flag}")))
+            } else {
+                Some(Ok(val.to_string()))
+            };
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -110,11 +164,45 @@ async fn generate_fresh_link_code(
     state: State<'_, SharedState>,
     options: HostSetupOptions,
 ) -> Result<AppConfig, String> {
-    let cfg = tokio::task::spawn_blocking(move || prepare_host_config(&options))
+    let existing = load_config();
+    let mut cfg = tokio::task::spawn_blocking(move || prepare_host_config(&options))
         .await
         .map_err(|e| e.to_string())??;
+    if existing.mode == "host" {
+        if !existing.wg_exe.trim().is_empty() {
+            cfg.wg_exe = existing.wg_exe;
+        }
+        if !existing.wg_interface.trim().is_empty() {
+            cfg.wg_interface = existing.wg_interface;
+        }
+        if !existing.wg_conf_path.trim().is_empty() {
+            cfg.wg_conf_path = existing.wg_conf_path;
+        }
+        if !existing.et_dir.trim().is_empty() {
+            cfg.et_dir = existing.et_dir;
+        }
+        cfg.clipboard_enabled = existing.clipboard_enabled;
+        cfg.mic_gate_mode = existing.mic_gate_mode;
+        cfg.mic_output_device = existing.mic_output_device;
+        cfg.mic_input_device = existing.mic_input_device;
+        cfg.mic_vad_enabled = existing.mic_vad_enabled;
+        if !existing.apollo_log_path.trim().is_empty() {
+            cfg.apollo_log_path = existing.apollo_log_path;
+        }
+    }
+    // Apply new wg_v6.conf & EasyTier config.toml and restart services BEFORE persisting config.json.
+    // If the user cancels UAC or service restart fails, the previous working config stays intact.
+    let cfg_apply = cfg.clone();
+    tokio::task::spawn_blocking(move || reapply_host_tunnels_elevated(&cfg_apply))
+        .await
+        .map_err(|e| e.to_string())??;
+
     save_config(&cfg)?;
     state.sync.restart(cfg.clone());
+    let cfg_probe = cfg.clone();
+    if let Ok(rep) = tokio::task::spawn_blocking(move || probe_environment(&cfg_probe)).await {
+        *state.probe_cache.lock().unwrap() = rep;
+    }
     Ok(cfg)
 }
 
@@ -125,25 +213,25 @@ fn set_toggles(state: State<'_, SharedState>, clipboard_enabled: bool, mic_enabl
 }
 
 #[tauri::command]
-fn launch_desktop(direct_stream: bool) -> Result<(), String> {
-    let cfg = load_config();
-    let target = if cfg.host_targets.contains(&"10.126.127.1".to_string()) {
-        "10.126.127.1"
-    } else {
-        "10.126.126.1"
-    };
+fn launch_desktop(state: State<'_, SharedState>, direct_stream: bool) -> Result<(), String> {
+    let runtime = state.sync.snapshot_telemetry();
+    let probe = state.probe_cache.lock().unwrap().clone();
+    let target = resolve_preferred_host_ip(&runtime, &probe);
     launch_moonlight_desktop(target, direct_stream)
 }
 
 #[tauri::command]
-fn open_pairing() -> Result<(), String> {
+fn open_pairing(state: State<'_, SharedState>) -> Result<(), String> {
     let cfg = load_config();
     let url = if cfg.mode == "host" {
-        "https://localhost:47990/pin"
+        "https://localhost:47990/pin".to_string()
     } else {
-        "https://10.126.127.1:47990/pin"
+        let runtime = state.sync.snapshot_telemetry();
+        let probe = state.probe_cache.lock().unwrap().clone();
+        let target = resolve_preferred_host_ip(&runtime, &probe);
+        format!("https://{target}:47990/pin")
     };
-    open_browser_url(url)
+    open_browser_url(&url)
 }
 
 #[tauri::command]
@@ -216,6 +304,7 @@ fn run_cli_self_test() -> Result<(), String> {
     let (hpriv, hpub) = link_code::generate_wg_keypair();
     let (cpriv, cpub) = link_code::generate_wg_keypair();
     assert_eq!(network_probe::derive_pubkey_from_priv_b64(&hpriv).as_deref(), Some(hpub.as_str()));
+    let default_peers: Vec<String> = DEFAULT_PUBLIC_ET_PEERS.iter().map(|s| s.to_string()).collect();
     let payload = LinkCodePayload {
         v: 1,
         host_name: "SELFTEST-HOST".into(),
@@ -223,9 +312,9 @@ fn run_cli_self_test() -> Result<(), String> {
         host_ipv4: "223.5.5.5".into(),
         host_ipv6: "2400:3200::1".into(),
         wg_port: 51820,
-        host_wg_pub: hpub,
-        client_wg_priv: cpriv,
-        client_wg_pub: cpub,
+        host_wg_pub: hpub.clone(),
+        client_wg_priv: cpriv.clone(),
+        client_wg_pub: cpub.clone(),
         wg_psk: link_code::generate_psk(),
         et_name: "sl-test".into(),
         et_secret: "sec-test".into(),
@@ -233,7 +322,7 @@ fn run_cli_self_test() -> Result<(), String> {
         sync_token: "tok-test".into(),
         mic_port: 51822,
         mic_enabled: true,
-        et_peers: vec!["tcp://public.easytier.top:11010".into()],
+        et_peers: default_peers.clone(),
         signaling_url: String::new(),
     };
     let code = link_code::encode_link_code(&payload)?;
@@ -242,7 +331,36 @@ fn run_cli_self_test() -> Result<(), String> {
     assert!(is_ipv4_endpoint("223.5.5.5:51820"));
     assert!(!is_ipv4_endpoint("[2400:3200::1]:51820"));
 
-    // 2. VAD + SM16 Mic packet + Win32 Clipboard pack/unpack + WinMM device scan
+    // 2. Config renderers & PowerShell single-quote escaping
+    let wg_host = link_code::render_wg_host_conf(&hpriv, &cpub, &payload.wg_psk, payload.wg_port, None);
+    let wg_cli = link_code::render_wg_client_conf(
+        &cpriv,
+        &hpub,
+        &payload.wg_psk,
+        payload.wg_port,
+        &payload.host_ipv6,
+        &payload.host_ipv4,
+    );
+    let et_host = link_code::render_easytier_conf(
+        "SELFTEST-HOST",
+        "10.126.126.1/24",
+        &payload.et_name,
+        &payload.et_secret,
+        "",
+        "",
+        &default_peers,
+    );
+    if !wg_host.contains("Address = 10.126.127.1/24") || !wg_cli.contains("Endpoint = [2400:3200::1]:51820") {
+        return Err("WireGuard config rendering check failed".to_string());
+    }
+    if !et_host.contains("udp://0.0.0.0:11010") || et_host.contains("[::]") {
+        return Err("EasyTier config rendering check failed".to_string());
+    }
+    if provisioner::ps_escape_single_quoted(r"C:\Users\O'Brien") != r"C:\Users\O''Brien" {
+        return Err("PowerShell single-quote escaping check failed".to_string());
+    }
+
+    // 3. VAD + SM16 Mic packet + Loopback UDP SM16 + Loopback TCP Sync frame roundtrip
     let mut vg = win32_media::AdaptiveVoiceGate::new(3, 22);
     let noise: Vec<u8> = [360i16; win32_media::MIC_FRAME_BYTES / 2]
         .iter()
@@ -257,18 +375,54 @@ fn run_cli_self_test() -> Result<(), String> {
     }
     let voiced = vg.process(&speech);
     assert_eq!(voiced.len(), 4);
+
     let pkt = win32_media::build_mic_packet(b"tok", 7, &speech);
-    let (seq, out_pcm) = win32_media::parse_mic_packet(&pkt, b"tok").ok_or("SM16 parse failed")?;
+    let udp_rx = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("UDP bind failed: {e}"))?;
+    let _ = udp_rx.set_read_timeout(Some(Duration::from_secs(2)));
+    let udp_addr = udp_rx.local_addr().map_err(|e| e.to_string())?;
+    let udp_tx = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("UDP tx bind failed: {e}"))?;
+    udp_tx.send_to(&pkt, udp_addr).map_err(|e| format!("UDP send failed: {e}"))?;
+    let mut udp_buf = [0u8; 2048];
+    let (n, _) = udp_rx.recv_from(&mut udp_buf).map_err(|e| format!("UDP recv failed: {e}"))?;
+    let (seq, out_pcm) = win32_media::parse_mic_packet(&udp_buf[..n], b"tok").ok_or("SM16 parse failed")?;
     assert_eq!(seq, 7);
     assert_eq!(out_pcm, speech);
+    if win32_media::parse_mic_packet(&udp_buf[..n], b"bad").is_some() {
+        return Err("SM16 bad token should be rejected".to_string());
+    }
+
+    // Loopback TCP Sync frame + clipboard pack/unpack roundtrip
+    let sample_utf8 = b"StreamLink --self-test TCP loopback".to_vec();
+    let sample_digest = win32_media::hash_text_digest(&sample_utf8);
+    let mut clip_items = HashMap::new();
+    clip_items.insert("utf8".to_string(), sample_utf8.clone());
+    let (clip_meta, clip_pay) = sync_engine::pack_clipboard("text", &clip_items, &sample_digest)?;
+    let wire = sync_engine::encode_wire_frame(&clip_meta, &clip_pay)?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("TCP bind failed: {e}"))?;
+    let tcp_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let srv = std::thread::spawn(move || -> Result<(), String> {
+        let (mut s, _) = listener.accept().map_err(|e| e.to_string())?;
+        s.write_all(&wire).map_err(|e| e.to_string())
+    });
+    let mut cli = TcpStream::connect(tcp_addr).map_err(|e| format!("TCP connect failed: {e}"))?;
+    let _ = cli.set_read_timeout(Some(Duration::from_secs(2)));
+    let (rx_meta, rx_pay) = sync_engine::recv_frame_json(&mut cli)?;
+    srv.join().map_err(|_| "TCP loopback thread panicked".to_string())??;
+    if rx_meta.get("type").and_then(|v| v.as_str()) != Some("clip") {
+        return Err("Loopback Sync frame type mismatch".to_string());
+    }
+    let unpacked = sync_engine::unpack_clipboard(&rx_meta, &rx_pay);
+    if unpacked.get("utf8") != Some(&sample_utf8) {
+        return Err("Loopback Sync clipboard payload mismatch".to_string());
+    }
 
     let (outs, ins) = win32_media::list_wave_devices();
     let clip_seq = win32_media::get_clipboard_sequence();
 
-    // 3. Temp wg_conf persist-before-start check
+    // 4. Temp wg_conf persist-before-start check
     let _ = persist_wg_conf_endpoint("", "2400:3200::1", 51820)?;
 
-    // 4. Read-only live environment probe (never alters existing setup)
+    // 5. Read-only live environment probe (never alters existing setup)
     let v6 = network_probe::get_outbound_global_ipv6("2400:3200::1").unwrap_or_default();
     let v4 = network_probe::get_outbound_local_ipv4("223.5.5.5").unwrap_or_default();
 
@@ -284,11 +438,195 @@ fn run_cli_self_test() -> Result<(), String> {
     Ok(())
 }
 
+fn run_cli_test_signaling(url: &str) -> Result<(), String> {
+    let base_url = url.trim();
+    if base_url.is_empty() {
+        return Err("Signaling URL cannot be empty".to_string());
+    }
+    let tok = link_code::generate_hex_secret(16);
+    let room_id = signaling::room_id_from_token(&tok);
+    let host_v6 = "2400:3200::1";
+    let host_v4 = "223.5.5.5";
+    let client_v6 = "2400:3200::2";
+    let client_v4 = "114.114.114.114";
+    let wg_port: u16 = 51820;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Tokio runtime error: {e}"))?;
+
+    rt.block_on(async {
+        let r1 = signaling::publish_and_fetch_room(base_url, &tok, "host", host_v6, host_v4, wg_port).await?;
+        let h1 = r1.host.as_ref().ok_or("Host peer missing after host publish")?;
+        if h1.ipv6 != host_v6 || h1.ipv4 != host_v4 || h1.port != wg_port {
+            return Err(format!("Host peer mismatch after publish: {h1:?}"));
+        }
+
+        let r2 = signaling::publish_and_fetch_room(base_url, &tok, "client", client_v6, client_v4, wg_port).await?;
+        let h2 = r2.host.as_ref().ok_or("Host peer missing in client publish response")?;
+        let c2 = r2.client.as_ref().ok_or("Client peer missing in client publish response")?;
+        if h2.ipv6 != host_v6 || h2.ipv4 != host_v4 || h2.port != wg_port {
+            return Err(format!("Host peer mismatch in client view: {h2:?}"));
+        }
+        if c2.ipv6 != client_v6 || c2.ipv4 != client_v4 || c2.port != wg_port {
+            return Err(format!("Client peer mismatch in client view: {c2:?}"));
+        }
+
+        let r3 = signaling::publish_and_fetch_room(base_url, &tok, "host", host_v6, host_v4, wg_port).await?;
+        let c3 = r3.client.as_ref().ok_or("Client peer missing in host refresh response")?;
+        if c3.ipv6 != client_v6 || c3.ipv4 != client_v4 || c3.port != wg_port {
+            return Err(format!("Client peer mismatch in host view: {c3:?}"));
+        }
+
+        let r4 = signaling::fetch_room(base_url, &tok).await?;
+        let h4 = r4.host.as_ref().ok_or("Host peer missing in GET fetch_room")?;
+        let c4 = r4.client.as_ref().ok_or("Client peer missing in GET fetch_room")?;
+        if h4.ipv6 != host_v6 || c4.ipv6 != client_v6 {
+            return Err(format!("GET fetch_room mismatch: host={h4:?} client={c4:?}"));
+        }
+        Ok::<(), String>(())
+    })?;
+
+    println!(
+        "SIGNALING E2E OK! url={base_url} room={room_id} host_v6={host_v6} client_v6={client_v6}"
+    );
+    Ok(())
+}
+
+fn run_cli_render_e2e_configs(out_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating output dir: {e}"))?;
+
+    let (host_priv, host_pub) = link_code::generate_wg_keypair();
+    let (client_priv, client_pub) = link_code::generate_wg_keypair();
+    let psk = link_code::generate_psk();
+    let et_name = format!("sl-e2e-{}", link_code::generate_hex_secret(4));
+    let et_secret = link_code::generate_hex_secret(10);
+    let sync_token = link_code::generate_hex_secret(16);
+    let wg_port: u16 = 51820;
+    let sync_port: u16 = 51821;
+    let mic_port: u16 = 51822;
+    let et_peers: Vec<String> = DEFAULT_PUBLIC_ET_PEERS.iter().map(|s| s.to_string()).collect();
+
+    let payload = LinkCodePayload {
+        v: 1,
+        host_name: "sl-e2e-host".to_string(),
+        network_mode: "all_scenario".to_string(),
+        host_ipv4: "223.5.5.5".to_string(),
+        host_ipv6: "2400:3200::1".to_string(),
+        wg_port,
+        host_wg_pub: host_pub.clone(),
+        client_wg_priv: client_priv.clone(),
+        client_wg_pub: client_pub.clone(),
+        wg_psk: psk.clone(),
+        et_name: et_name.clone(),
+        et_secret: et_secret.clone(),
+        sync_port,
+        sync_token: sync_token.clone(),
+        mic_port,
+        mic_enabled: true,
+        et_peers: et_peers.clone(),
+        signaling_url: String::new(),
+    };
+    let link_code_str = link_code::encode_link_code(&payload)?;
+    let decoded = decode_link_code(&link_code_str)?;
+
+    let wg_host_conf = link_code::render_wg_host_conf(
+        &host_priv,
+        &decoded.client_wg_pub,
+        &decoded.wg_psk,
+        decoded.wg_port,
+        None,
+    );
+    let wg_client_conf = link_code::render_wg_client_conf(
+        &decoded.client_wg_priv,
+        &decoded.host_wg_pub,
+        &decoded.wg_psk,
+        decoded.wg_port,
+        &decoded.host_ipv6,
+        &decoded.host_ipv4,
+    );
+    let et_host_toml = link_code::render_easytier_conf(
+        "sl-e2e-host",
+        "10.126.126.1/24",
+        &decoded.et_name,
+        &decoded.et_secret,
+        "",
+        "",
+        &decoded.et_peers,
+    );
+    let et_client_toml = link_code::render_easytier_conf(
+        "sl-e2e-client",
+        "10.126.126.2/24",
+        &decoded.et_name,
+        &decoded.et_secret,
+        &decoded.host_ipv4,
+        &decoded.host_ipv6,
+        &decoded.et_peers,
+    );
+
+    std::fs::write(out_dir.join("wg_v6.conf"), wg_host_conf.as_bytes())
+        .map_err(|e| format!("Write wg_v6.conf failed: {e}"))?;
+    std::fs::write(out_dir.join("wg_v6_client.conf"), wg_client_conf.as_bytes())
+        .map_err(|e| format!("Write wg_v6_client.conf failed: {e}"))?;
+    std::fs::write(out_dir.join("et_host.toml"), et_host_toml.as_bytes())
+        .map_err(|e| format!("Write et_host.toml failed: {e}"))?;
+    std::fs::write(out_dir.join("et_client.toml"), et_client_toml.as_bytes())
+        .map_err(|e| format!("Write et_client.toml failed: {e}"))?;
+
+    let meta = serde_json::json!({
+        "link_code": link_code_str,
+        "host_wg_pub": host_pub,
+        "client_wg_pub": client_pub,
+        "wg_port": wg_port,
+        "wg_interface": "wg_v6",
+        "et_network_name": et_name,
+        "et_network_secret": et_secret,
+        "et_public_peers": et_peers,
+        "sync_port": sync_port,
+        "sync_token": sync_token,
+        "mic_port": mic_port,
+        "files": {
+            "wg_host_conf": "wg_v6.conf",
+            "wg_client_conf": "wg_v6_client.conf",
+            "et_host_toml": "et_host.toml",
+            "et_client_toml": "et_client.toml",
+        }
+    });
+    let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("meta.json"), meta_json.as_bytes())
+        .map_err(|e| format!("Write meta.json failed: {e}"))?;
+
+    println!(
+        "E2E CONFIGS RENDERED OK! dir={} host_wg_pub={} et_net={}",
+        out_dir.display(),
+        host_pub,
+        et_name
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
         if let Err(e) = run_cli_self_test() {
             eprintln!("SELF-TEST FAILED: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(sig_res) = find_cli_arg_value(&args, "--test-signaling") {
+        let res = sig_res.and_then(|url| run_cli_test_signaling(&url));
+        if let Err(e) = res {
+            eprintln!("SIGNALING E2E FAILED: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(dir_res) = find_cli_arg_value(&args, "--render-e2e-configs") {
+        let res = dir_res.and_then(|dir| run_cli_render_e2e_configs(Path::new(&dir)));
+        if let Err(e) = res {
+            eprintln!("RENDER E2E CONFIGS FAILED: {e}");
             std::process::exit(1);
         }
         return;
@@ -333,15 +671,19 @@ fn main() {
                         }
                     }
                     "desktop" => {
-                        let cfg = load_config();
-                        let target = if cfg.host_targets.contains(&"10.126.127.1".to_string()) {
-                            "10.126.127.1"
+                        let target = if let Some(st) = app.try_state::<SharedState>() {
+                            let runtime = st.sync.snapshot_telemetry();
+                            let probe = st.probe_cache.lock().unwrap().clone();
+                            resolve_preferred_host_ip(&runtime, &probe)
                         } else {
-                            "10.126.126.1"
+                            "10.126.127.1"
                         };
                         let _ = launch_moonlight_desktop(target, false);
                     }
                     "quit" => {
+                        if let Some(st) = app.try_state::<SharedState>() {
+                            st.sync.stop_all();
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -413,4 +755,96 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running StreamLink");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_preferred_host_ip_precedence() {
+        let mut rt = RuntimeTelemetry::default();
+        let mut pr = EnvProbeReport::default();
+
+        // Default fallback when nothing is reachable
+        assert_eq!(resolve_preferred_host_ip(&rt, &pr), "10.126.127.1");
+
+        // Fallback to active_control_host when ICMP pings are unavailable
+        rt.active_control_host = "10.126.126.1".to_string();
+        assert_eq!(resolve_preferred_host_ip(&rt, &pr), "10.126.126.1");
+
+        // Probe rtt_126 beats default
+        rt.active_control_host.clear();
+        pr.rtt_126_ms = Some(28);
+        assert_eq!(resolve_preferred_host_ip(&rt, &pr), "10.126.126.1");
+
+        // Probe rtt_127 beats probe rtt_126
+        pr.rtt_127_ms = Some(14);
+        assert_eq!(resolve_preferred_host_ip(&rt, &pr), "10.126.127.1");
+
+        // Live runtime rtt_126 beats stale probe rtt_127 when WG dropped
+        rt.rtt_126_ms = Some(30);
+        assert_eq!(resolve_preferred_host_ip(&rt, &pr), "10.126.126.1");
+
+        // Live runtime rtt_127 always wins
+        rt.rtt_127_ms = Some(10);
+        assert_eq!(resolve_preferred_host_ip(&rt, &pr), "10.126.127.1");
+    }
+
+    #[test]
+    fn test_find_cli_arg_value() {
+        let args = vec![
+            "StreamLink.exe".to_string(),
+            "--test-signaling".to_string(),
+            "http://127.0.0.1:8787".to_string(),
+        ];
+        assert_eq!(
+            find_cli_arg_value(&args, "--test-signaling"),
+            Some(Ok("http://127.0.0.1:8787".to_string()))
+        );
+        assert_eq!(find_cli_arg_value(&args, "--render-e2e-configs"), None);
+
+        let eq_args = vec![
+            "StreamLink.exe".to_string(),
+            "--render-e2e-configs=C:\\Temp\\e2e".to_string(),
+        ];
+        assert_eq!(
+            find_cli_arg_value(&eq_args, "--render-e2e-configs"),
+            Some(Ok("C:\\Temp\\e2e".to_string()))
+        );
+
+        let missing = vec!["StreamLink.exe".to_string(), "--test-signaling".to_string()];
+        assert!(matches!(
+            find_cli_arg_value(&missing, "--test-signaling"),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn test_render_e2e_configs_files_and_metadata() {
+        let dir = std::env::temp_dir().join(format!("sl_e2e_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        run_cli_render_e2e_configs(&dir).expect("render e2e configs");
+
+        let wg_host = std::fs::read_to_string(dir.join("wg_v6.conf")).unwrap();
+        let wg_cli = std::fs::read_to_string(dir.join("wg_v6_client.conf")).unwrap();
+        let et_host = std::fs::read_to_string(dir.join("et_host.toml")).unwrap();
+        let et_cli = std::fs::read_to_string(dir.join("et_client.toml")).unwrap();
+        let meta_raw = std::fs::read_to_string(dir.join("meta.json")).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+
+        assert!(wg_host.contains("Address = 10.126.127.1/24"));
+        assert!(wg_host.contains("ListenPort = 51820"));
+        assert!(wg_cli.contains("Address = 10.126.127.2/24"));
+        assert!(wg_cli.contains(meta["host_wg_pub"].as_str().unwrap()));
+        assert!(et_host.contains("ipv4 = \"10.126.126.1/24\""));
+        assert!(et_cli.contains("ipv4 = \"10.126.126.2/24\""));
+        assert!(!et_host.contains("[::]"));
+        assert!(!et_cli.contains("[::]"));
+        assert!(meta["link_code"].as_str().unwrap().starts_with("SL1-"));
+        assert_eq!(meta["wg_interface"].as_str(), Some("wg_v6"));
+        assert_eq!(meta["wg_port"].as_u64(), Some(51820));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

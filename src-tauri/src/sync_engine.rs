@@ -15,7 +15,7 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -23,6 +23,17 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn tokens_equal_ct(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -166,13 +177,14 @@ pub fn hot_update_wireguard_endpoint(
 pub struct SyncController {
     cfg: Mutex<AppConfig>,
     telemetry: Arc<RwLock<RuntimeTelemetry>>,
-    stop: Arc<AtomicBool>,
+    current_stop: Mutex<Arc<AtomicBool>>,
     clipboard_enabled: Arc<AtomicBool>,
     mic_enabled: Arc<AtomicBool>,
     mic_gate_active: Arc<AtomicBool>,
     mic_rms: Arc<AtomicU32>,
     manual_upgrade_req: Arc<AtomicBool>,
-    active_writer: Arc<Mutex<Option<TcpStream>>>,
+    conn_seq: Arc<AtomicU64>,
+    active_writer: Arc<Mutex<Option<(u64, TcpStream)>>>,
     active_host: Arc<RwLock<String>>,
     last_hash: Arc<Mutex<String>>,
     last_seq: Arc<AtomicU32>,
@@ -193,12 +205,13 @@ impl SyncController {
         Arc::new(Self {
             cfg: Mutex::new(initial),
             telemetry: Arc::new(RwLock::new(tel)),
-            stop: Arc::new(AtomicBool::new(false)),
+            current_stop: Mutex::new(Arc::new(AtomicBool::new(false))),
             clipboard_enabled: Arc::new(AtomicBool::new(clip_en)),
             mic_enabled: Arc::new(AtomicBool::new(mic_en)),
             mic_gate_active: Arc::new(AtomicBool::new(false)),
             mic_rms: Arc::new(AtomicU32::new(0)),
             manual_upgrade_req: Arc::new(AtomicBool::new(false)),
+            conn_seq: Arc::new(AtomicU64::new(0)),
             active_writer: Arc::new(Mutex::new(None)),
             active_host: Arc::new(RwLock::new(String::new())),
             last_hash: Arc::new(Mutex::new(String::new())),
@@ -207,6 +220,35 @@ impl SyncController {
             last_host_v6: Arc::new(Mutex::new(host_v6)),
             generation: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    fn is_gen_stopped(&self, gen: u64, stop: &AtomicBool) -> bool {
+        stop.load(Ordering::Relaxed) || self.generation.load(Ordering::Relaxed) != gen
+    }
+
+    fn close_active_writer(&self) {
+        let mut guard = self.active_writer.lock().unwrap();
+        if let Some((_, ref sock)) = *guard {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+        *guard = None;
+    }
+
+    pub fn stop_all(&self) {
+        let old_stop = {
+            let mut guard = self.current_stop.lock().unwrap();
+            std::mem::replace(&mut *guard, Arc::new(AtomicBool::new(true)))
+        };
+        old_stop.store(true, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.close_active_writer();
+        *self.active_host.write().unwrap() = String::new();
+        self.mic_gate_active.store(false, Ordering::Relaxed);
+        self.mic_rms.store(0, Ordering::Relaxed);
+        if let Ok(mut t) = self.telemetry.write() {
+            t.sync_connected = false;
+            t.active_control_host.clear();
+        }
     }
 
     pub fn push_log(&self, line: &str) {
@@ -245,16 +287,19 @@ impl SyncController {
     }
 
     pub fn restart(self: &Arc<Self>, new_cfg: AppConfig) {
-        self.stop.store(true, Ordering::Relaxed);
+        let new_stop = Arc::new(AtomicBool::new(false));
+        let old_stop = {
+            let mut guard = self.current_stop.lock().unwrap();
+            std::mem::replace(&mut *guard, Arc::clone(&new_stop))
+        };
+        old_stop.store(true, Ordering::SeqCst);
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        {
-            let mut w = self.active_writer.lock().unwrap();
-            *w = None;
-        }
-        std::thread::sleep(Duration::from_millis(120));
-        self.stop.store(false, Ordering::Relaxed);
+        self.close_active_writer();
+        *self.active_host.write().unwrap() = String::new();
         self.clipboard_enabled.store(new_cfg.clipboard_enabled, Ordering::Relaxed);
         self.mic_enabled.store(new_cfg.mic_enabled, Ordering::Relaxed);
+        self.mic_gate_active.store(false, Ordering::Relaxed);
+        self.mic_rms.store(0, Ordering::Relaxed);
         *self.last_host_v6.lock().unwrap() = new_cfg.host_ipv6_probe.clone();
         {
             let mut c = self.cfg.lock().unwrap();
@@ -264,31 +309,94 @@ impl SyncController {
             t.mode = new_cfg.mode.clone();
             t.sync_connected = false;
             t.external_sync_detected = false;
+            t.active_control_host.clear();
         }
         if new_cfg.mode == "host" || new_cfg.mode == "client" {
-            self.start_loops(gen);
+            self.start_loops(gen, new_stop);
         }
     }
 
     pub fn start(self: &Arc<Self>) {
+        let new_stop = Arc::new(AtomicBool::new(false));
+        let old_stop = {
+            let mut guard = self.current_stop.lock().unwrap();
+            std::mem::replace(&mut *guard, Arc::clone(&new_stop))
+        };
+        old_stop.store(true, Ordering::SeqCst);
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.start_loops(gen);
+        self.start_loops(gen, new_stop);
     }
 
     fn send_safe(&self, meta: &serde_json::Value, payload: &[u8]) -> bool {
-        let mut guard = self.active_writer.lock().unwrap();
-        let Some(ref mut sock) = *guard else {
-            return false;
-        };
-        if send_frame_json(sock, meta, payload).is_ok() {
-            true
-        } else {
+        let failed_id = {
+            let mut guard = self.active_writer.lock().unwrap();
+            let Some((id, ref mut sock)) = *guard else {
+                return false;
+            };
+            if send_frame_json(sock, meta, payload).is_ok() {
+                return true;
+            }
+            let _ = sock.shutdown(Shutdown::Both);
             *guard = None;
-            false
+            id
+        };
+        if self.conn_seq.load(Ordering::SeqCst) == failed_id {
+            if let Ok(mut t) = self.telemetry.write() {
+                if self.conn_seq.load(Ordering::SeqCst) == failed_id {
+                    t.sync_connected = false;
+                }
+            }
         }
+        false
     }
 
-    fn start_loops(self: &Arc<Self>, gen: u64) {
+    fn send_safe_for(&self, conn_id: u64, meta: &serde_json::Value, payload: &[u8]) -> bool {
+        let failed = {
+            let mut guard = self.active_writer.lock().unwrap();
+            let Some((id, ref mut sock)) = *guard else {
+                return false;
+            };
+            if id != conn_id {
+                return false;
+            }
+            if send_frame_json(sock, meta, payload).is_ok() {
+                return true;
+            }
+            let _ = sock.shutdown(Shutdown::Both);
+            *guard = None;
+            true
+        };
+        if failed && self.conn_seq.load(Ordering::SeqCst) == conn_id {
+            if let Ok(mut t) = self.telemetry.write() {
+                if self.conn_seq.load(Ordering::SeqCst) == conn_id {
+                    t.sync_connected = false;
+                }
+            }
+        }
+        false
+    }
+
+    fn resolve_client_mic_target_ip(&self) -> String {
+        if let Ok(t) = self.telemetry.read() {
+            if t.rtt_127_ms.is_some() {
+                return "10.126.127.1".to_string();
+            }
+        }
+        if let Ok(ah) = self.active_host.read() {
+            let trimmed = ah.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Ok(t) = self.telemetry.read() {
+            if t.rtt_126_ms.is_some() {
+                return "10.126.126.1".to_string();
+            }
+        }
+        "10.126.127.1".to_string()
+    }
+
+    fn start_loops(self: &Arc<Self>, gen: u64, stop: Arc<AtomicBool>) {
         let cfg = self.cfg.lock().unwrap().clone();
         if cfg.mode != "host" && cfg.mode != "client" {
             return;
@@ -297,20 +405,21 @@ impl SyncController {
 
         // Telemetry & optional signaling loop (runs even in external passive monitor mode)
         let me_mon = Arc::clone(self);
-        std::thread::spawn(move || me_mon.telemetry_and_signaling_loop(gen));
+        let stop_mon = Arc::clone(&stop);
+        std::thread::spawn(move || me_mon.telemetry_and_signaling_loop(gen, stop_mon));
 
         if cfg.mode == "host" {
             let me = Arc::clone(self);
-            std::thread::spawn(move || me.run_host_loop(gen));
+            std::thread::spawn(move || me.run_host_loop(gen, stop));
         } else {
             let me = Arc::clone(self);
-            std::thread::spawn(move || me.run_client_loop(gen));
+            std::thread::spawn(move || me.run_client_loop(gen, stop));
         }
     }
 
-    fn telemetry_and_signaling_loop(&self, gen: u64) {
+    fn telemetry_and_signaling_loop(&self, gen: u64, stop: Arc<AtomicBool>) {
         let mut tick = 0u64;
-        while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == gen {
+        while !self.is_gen_stopped(gen, &stop) {
             let cfg = self.cfg.lock().unwrap().clone();
             let wg_running = service_is_running(&format!("WireGuardTunnel${}", cfg.wg_interface));
             let vip_127 = if cfg.mode == "host" { "10.126.127.2" } else { "10.126.127.1" };
@@ -335,6 +444,9 @@ impl SyncController {
                 false
             };
 
+            if self.is_gen_stopped(gen, &stop) {
+                return;
+            }
             if let Ok(mut t) = self.telemetry.write() {
                 t.rtt_127_ms = r127;
                 t.rtt_126_ms = r126;
@@ -391,7 +503,7 @@ impl SyncController {
 
             tick += 1;
             for _ in 0..30 {
-                if self.stop.load(Ordering::Relaxed) || self.generation.load(Ordering::Relaxed) != gen {
+                if self.is_gen_stopped(gen, &stop) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -399,13 +511,13 @@ impl SyncController {
         }
     }
 
-    fn clipboard_watcher_loop(&self, gen: u64) {
+    fn clipboard_watcher_loop(&self, gen: u64, stop: Arc<AtomicBool>) {
         if let Some((_, _, h)) = read_clipboard() {
             *self.last_hash.lock().unwrap() = h;
         }
-        while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == gen {
+        while !self.is_gen_stopped(gen, &stop) {
             std::thread::sleep(Duration::from_millis(200));
-            if !self.clipboard_enabled.load(Ordering::Relaxed) {
+            if self.is_gen_stopped(gen, &stop) || !self.clipboard_enabled.load(Ordering::Relaxed) {
                 continue;
             }
             let seq = get_clipboard_sequence();
@@ -431,15 +543,24 @@ impl SyncController {
         }
     }
 
-    fn handle_incoming_loop(&self, gen: u64, mut reader: TcpStream, peer_addr: String) {
+    fn handle_incoming_loop(
+        &self,
+        gen: u64,
+        conn_id: u64,
+        stop: Arc<AtomicBool>,
+        mut reader: TcpStream,
+        peer_addr: String,
+    ) {
         loop {
-            if self.stop.load(Ordering::Relaxed) || self.generation.load(Ordering::Relaxed) != gen {
+            if self.is_gen_stopped(gen, &stop) {
                 break;
             }
             let (meta, payload) = match recv_frame_json(&mut reader) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.push_log(&format!("连接断开 {peer_addr}: {e}"));
+                    if !self.is_gen_stopped(gen, &stop) {
+                        self.push_log(&format!("连接断开 {peer_addr}: {e}"));
+                    }
                     break;
                 }
             };
@@ -474,17 +595,19 @@ impl SyncController {
 
                     if delay_ms > 0 && !peer_v6.is_empty() {
                         if let Some(ref mv6) = my_v6 {
-                            let _ = self.send_safe(
+                            let _ = self.send_safe_for(
+                                conn_id,
                                 &serde_json::json!({"type":"v6_ack","ipv6":mv6,"force":force,"delayed":true,"mic_active":mic_active}),
                                 &[],
                             );
                         } else {
-                            let _ = self.send_safe(
+                            let _ = self.send_safe_for(
+                                conn_id,
                                 &serde_json::json!({"type":"pong","delayed":true,"mic_active":mic_active}),
                                 &[],
                             );
                         }
-                        let stop_cl = Arc::clone(&self.stop);
+                        let stop_cl = Arc::clone(&stop);
                         let gen_cl = Arc::clone(&self.generation);
                         let ep_cl = Arc::clone(&self.last_peer_ep);
                         std::thread::spawn(move || {
@@ -518,12 +641,17 @@ impl SyncController {
                             }
                         }
                         if let Some(mv6) = my_v6 {
-                            let _ = self.send_safe(
+                            let _ = self.send_safe_for(
+                                conn_id,
                                 &serde_json::json!({"type":"v6_ack","ipv6":mv6,"force":force,"mic_active":mic_active}),
                                 &[],
                             );
                         } else {
-                            let _ = self.send_safe(&serde_json::json!({"type":"pong","mic_active":mic_active}), &[]);
+                            let _ = self.send_safe_for(
+                                conn_id,
+                                &serde_json::json!({"type":"pong","mic_active":mic_active}),
+                                &[],
+                            );
                         }
                     }
                 }
@@ -548,14 +676,30 @@ impl SyncController {
                 }
                 "ping" => {
                     let ma = self.mic_gate_active.load(Ordering::Relaxed);
-                    let _ = self.send_safe(&serde_json::json!({"type":"pong","mic_active":ma}), &[]);
+                    let _ = self.send_safe_for(
+                        conn_id,
+                        &serde_json::json!({"type":"pong","mic_active":ma}),
+                        &[],
+                    );
                 }
                 _ => {}
             }
         }
-        *self.active_writer.lock().unwrap() = None;
-        if let Ok(mut t) = self.telemetry.write() {
-            t.sync_connected = false;
+        // Only clear active_writer & sync_connected if this socket is still the active connection.
+        let mut cleared_writer = false;
+        {
+            let mut guard = self.active_writer.lock().unwrap();
+            if matches!(*guard, Some((id, _)) if id == conn_id) {
+                *guard = None;
+                cleared_writer = true;
+            }
+        }
+        if cleared_writer || self.conn_seq.load(Ordering::SeqCst) == conn_id {
+            if let Ok(mut t) = self.telemetry.write() {
+                if self.conn_seq.load(Ordering::SeqCst) == conn_id {
+                    t.sync_connected = false;
+                }
+            }
         }
     }
 
@@ -578,22 +722,41 @@ impl SyncController {
         }
     }
 
-    fn run_host_loop(self: Arc<Self>, gen: u64) {
+    fn run_host_loop(self: Arc<Self>, gen: u64, stop: Arc<AtomicBool>) {
         let cfg = self.cfg.lock().unwrap().clone();
-        let listener = match TcpListener::bind(("0.0.0.0", cfg.sync_port)) {
-            Ok(l) => l,
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                // Existing StreamSyncHost is already running on 51821 — switch cleanly to passive monitor mode!
-                if let Ok(mut t) = self.telemetry.write() {
-                    t.external_sync_detected = true;
-                    t.sync_connected = true;
-                    t.carrier_state = "external".to_string();
-                }
-                self.push_log("检测到外部同步后台已在运行，自动切换为安全协同监控模式");
+        let mut listener_opt = None;
+        let mut saw_addr_in_use = false;
+        for _ in 0..8 {
+            if self.is_gen_stopped(gen, &stop) {
                 return;
             }
-            Err(e) => {
-                self.push_log(&format!("Host 监听 {} 失败: {e}", cfg.sync_port));
+            match TcpListener::bind(("0.0.0.0", cfg.sync_port)) {
+                Ok(l) => {
+                    listener_opt = Some(l);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    saw_addr_in_use = true;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => {
+                    self.push_log(&format!("Host 监听 {} 失败: {e}", cfg.sync_port));
+                    return;
+                }
+            }
+        }
+        let listener = match listener_opt {
+            Some(l) => l,
+            None => {
+                if saw_addr_in_use && !self.is_gen_stopped(gen, &stop) {
+                    // Existing StreamSyncHost is already running on sync_port — switch cleanly to passive monitor mode!
+                    if let Ok(mut t) = self.telemetry.write() {
+                        t.external_sync_detected = true;
+                        t.sync_connected = true;
+                        t.carrier_state = "external".to_string();
+                    }
+                    self.push_log("检测到外部同步后台已在运行，自动切换为安全协同监控模式");
+                }
                 return;
             }
         };
@@ -602,18 +765,21 @@ impl SyncController {
 
         // Start clipboard watcher
         let me_clip = Arc::clone(&self);
-        std::thread::spawn(move || me_clip.clipboard_watcher_loop(gen));
+        let stop_clip = Arc::clone(&stop);
+        std::thread::spawn(move || me_clip.clipboard_watcher_loop(gen, stop_clip));
 
         // Start Host MicReceiver UDP + VB-CABLE playback + Apollo privacy gate watcher
         if cfg.mic_enabled {
             let me_mic = Arc::clone(&self);
-            std::thread::spawn(move || me_mic.run_host_mic_receiver(gen));
+            let stop_mic = Arc::clone(&stop);
+            std::thread::spawn(move || me_mic.run_host_mic_receiver(gen, stop_mic));
             let me_apollo = Arc::clone(&self);
-            std::thread::spawn(move || me_apollo.run_host_apollo_watcher(gen));
+            let stop_apollo = Arc::clone(&stop);
+            std::thread::spawn(move || me_apollo.run_host_apollo_watcher(gen, stop_apollo));
         }
 
         let allowed = ["10.126.126.", "10.126.127.", "127.0.0."];
-        while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == gen {
+        while !self.is_gen_stopped(gen, &stop) {
             match listener.accept() {
                 Ok((mut conn, addr)) => {
                     let ip = addr.ip().to_string();
@@ -626,7 +792,9 @@ impl SyncController {
                         continue;
                     };
                     let tok = meta.get("token").and_then(|v| v.as_str()).unwrap_or("");
-                    if meta.get("type").and_then(|v| v.as_str()) != Some("auth") || tok != cfg.sync_token {
+                    if meta.get("type").and_then(|v| v.as_str()) != Some("auth")
+                        || !tokens_equal_ct(tok, &cfg.sync_token)
+                    {
                         continue;
                     }
                     let ma = self.mic_gate_active.load(Ordering::Relaxed);
@@ -643,14 +811,24 @@ impl SyncController {
                     let Ok(writer) = conn.try_clone() else {
                         continue;
                     };
-                    *self.active_writer.lock().unwrap() = Some(writer);
+                    let conn_id = self.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    {
+                        let mut guard = self.active_writer.lock().unwrap();
+                        if let Some((_, ref prev)) = *guard {
+                            let _ = prev.shutdown(Shutdown::Both);
+                        }
+                        *guard = Some((conn_id, writer));
+                    }
                     if let Ok(mut t) = self.telemetry.write() {
                         t.sync_connected = true;
                         t.active_control_host = addr.to_string();
                     }
                     self.push_log(&format!("客户端已连接 {addr}"));
                     let me_inc = Arc::clone(&self);
-                    std::thread::spawn(move || me_inc.handle_incoming_loop(gen, conn, addr.to_string()));
+                    let stop_inc = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        me_inc.handle_incoming_loop(gen, conn_id, stop_inc, conn, addr.to_string())
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(100));
@@ -662,8 +840,8 @@ impl SyncController {
         }
     }
 
-    fn run_host_apollo_watcher(&self, gen: u64) {
-        while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == gen {
+    fn run_host_apollo_watcher(&self, gen: u64, stop: Arc<AtomicBool>) {
+        while !self.is_gen_stopped(gen, &stop) {
             let cfg = self.cfg.lock().unwrap().clone();
             let active = if !self.mic_enabled.load(Ordering::Relaxed) {
                 false
@@ -681,21 +859,42 @@ impl SyncController {
                     "Moonlight 已断开 -> 关闭虚拟麦克风"
                 });
             }
-            std::thread::sleep(Duration::from_secs(1));
+            for _ in 0..10 {
+                if self.is_gen_stopped(gen, &stop) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
-    fn run_host_mic_receiver(&self, gen: u64) {
+    fn run_host_mic_receiver(&self, gen: u64, stop: Arc<AtomicBool>) {
         let cfg = self.cfg.lock().unwrap().clone();
-        let Ok(sock) = UdpSocket::bind(("0.0.0.0", cfg.mic_port)) else {
+        let mut sock_opt = None;
+        for _ in 0..10 {
+            if self.is_gen_stopped(gen, &stop) {
+                return;
+            }
+            match UdpSocket::bind(("0.0.0.0", cfg.mic_port)) {
+                Ok(s) => {
+                    sock_opt = Some(s);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => return,
+            }
+        }
+        let Some(sock) = sock_opt else {
             return;
         };
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
 
         let queue = Arc::new(Mutex::new(VecDeque::<Vec<u8>>::with_capacity(4)));
         let cond = Arc::new(Condvar::new());
         let last_rx_ms = Arc::new(AtomicU64::new(0));
-        let stop_play = Arc::clone(&self.stop);
+        let stop_play = Arc::clone(&stop);
 
         let q_play = Arc::clone(&queue);
         let c_play = Arc::clone(&cond);
@@ -708,7 +907,7 @@ impl SyncController {
         let allowed = ["10.126.126.", "10.126.127.", "127.0.0."];
         let tok_bytes = cfg.sync_token.as_bytes().to_vec();
         let mut buf = [0u8; 2048];
-        while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == gen {
+        while !self.is_gen_stopped(gen, &stop) {
             let Ok((n, src)) = sock.recv_from(&mut buf) else {
                 continue;
             };
@@ -731,61 +930,70 @@ impl SyncController {
             g.push_back(pcm);
             cond.notify_one();
         }
+        cond.notify_all();
     }
 
-    fn run_client_mic_sender(&self, gen: u64) {
+    fn run_client_mic_sender(&self, gen: u64, stop: Arc<AtomicBool>) {
         let cfg = self.cfg.lock().unwrap().clone();
         let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
             return;
         };
         let mut seq: u32 = 0;
         let tok = cfg.sync_token.as_bytes().to_vec();
-        let target = format!("10.126.127.1:{}", cfg.mic_port);
 
-        while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == gen {
+        while !self.is_gen_stopped(gen, &stop) {
             if !self.mic_gate_active.load(Ordering::Relaxed) || !self.mic_enabled.load(Ordering::Relaxed) {
                 self.mic_rms.store(0, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
+            let mut cached_target = format!("{}:{}", self.resolve_client_mic_target_ip(), cfg.mic_port);
+            let mut last_resolve = Instant::now();
             run_wave_in_capture(
                 &cfg.mic_input_device,
                 cfg.mic_vad_enabled,
                 &self.mic_gate_active,
-                &self.stop,
+                &stop,
                 &self.mic_rms,
                 |frame| {
                     if !self.mic_enabled.load(Ordering::Relaxed) {
                         return;
                     }
+                    if last_resolve.elapsed() >= Duration::from_secs(1) {
+                        cached_target = format!("{}:{}", self.resolve_client_mic_target_ip(), cfg.mic_port);
+                        last_resolve = Instant::now();
+                    }
                     if frame.len() == MIC_FRAME_BYTES {
                         seq = seq.wrapping_add(1);
                         let pkt = build_mic_packet(&tok, seq, frame);
-                        let _ = sock.send_to(&pkt, &target);
+                        let _ = sock.send_to(&pkt, &cached_target);
                     }
                 },
             );
         }
     }
 
-    fn run_client_loop(self: Arc<Self>, gen: u64) {
+    fn run_client_loop(self: Arc<Self>, gen: u64, stop: Arc<AtomicBool>) {
         let cfg = self.cfg.lock().unwrap().clone();
         let me_clip = Arc::clone(&self);
-        std::thread::spawn(move || me_clip.clipboard_watcher_loop(gen));
+        let stop_clip = Arc::clone(&stop);
+        std::thread::spawn(move || me_clip.clipboard_watcher_loop(gen, stop_clip));
 
         if cfg.mic_enabled {
             let me_mic = Arc::clone(&self);
-            std::thread::spawn(move || me_mic.run_client_mic_sender(gen));
+            let stop_mic = Arc::clone(&stop);
+            std::thread::spawn(move || me_mic.run_client_mic_sender(gen, stop_mic));
         }
 
         let me_hb = Arc::clone(&self);
-        std::thread::spawn(move || me_hb.run_client_heartbeat(gen));
+        let stop_hb = Arc::clone(&stop);
+        std::thread::spawn(move || me_hb.run_client_heartbeat(gen, stop_hb));
 
-        while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == gen {
+        while !self.is_gen_stopped(gen, &stop) {
             let cfg_now = self.cfg.lock().unwrap().clone();
             let mut connected = false;
             for host in &cfg_now.host_targets {
-                if self.stop.load(Ordering::Relaxed) {
+                if self.is_gen_stopped(gen, &stop) {
                     return;
                 }
                 let Ok(addr) = format!("{host}:{}", cfg_now.sync_port).parse() else {
@@ -809,8 +1017,15 @@ impl SyncController {
                 let Ok(writer) = sock.try_clone() else {
                     continue;
                 };
+                let conn_id = self.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 *self.active_host.write().unwrap() = host.clone();
-                *self.active_writer.lock().unwrap() = Some(writer);
+                {
+                    let mut guard = self.active_writer.lock().unwrap();
+                    if let Some((_, ref prev)) = *guard {
+                        let _ = prev.shutdown(Shutdown::Both);
+                    }
+                    *guard = Some((conn_id, writer));
+                }
                 if let Ok(mut t) = self.telemetry.write() {
                     t.sync_connected = true;
                     t.active_control_host = host.clone();
@@ -820,19 +1035,31 @@ impl SyncController {
                 }
                 self.push_log(&format!("已连接到主机控制通道 {host}:{}", cfg_now.sync_port));
                 connected = true;
-                self.handle_incoming_loop(gen, sock, host.clone());
-                *self.active_host.write().unwrap() = String::new();
+                self.handle_incoming_loop(gen, conn_id, Arc::clone(&stop), sock, host.clone());
+                if self.conn_seq.load(Ordering::SeqCst) == conn_id {
+                    *self.active_host.write().unwrap() = String::new();
+                }
                 break;
             }
             if !connected {
-                std::thread::sleep(Duration::from_secs(1));
+                for _ in 0..10 {
+                    if self.is_gen_stopped(gen, &stop) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             } else {
-                std::thread::sleep(Duration::from_millis(400));
+                for _ in 0..4 {
+                    if self.is_gen_stopped(gen, &stop) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
     }
 
-    fn run_client_heartbeat(&self, gen: u64) {
+    fn run_client_heartbeat(&self, gen: u64, stop: Arc<AtomicBool>) {
         let mut last_v6: Option<String> = get_outbound_global_ipv6("2400:3200::1");
         let mut last_v4: Option<String> = get_outbound_local_ipv4("223.5.5.5");
         let mut last_hb = Instant::now() - Duration::from_secs(5);
@@ -840,8 +1067,13 @@ impl SyncController {
         let mut drain_attempts: HashMap<String, u32> = HashMap::new();
         let mut last_drain = Instant::now() - Duration::from_secs(30);
 
-        while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == gen {
-            std::thread::sleep(Duration::from_secs(1));
+        while !self.is_gen_stopped(gen, &stop) {
+            for _ in 0..10 {
+                if self.is_gen_stopped(gen, &stop) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             let cfg = self.cfg.lock().unwrap().clone();
             let probe = {
                 let lh = self.last_host_v6.lock().unwrap();
@@ -862,7 +1094,7 @@ impl SyncController {
                 last_v6 = cur_v6.clone();
                 last_v4 = cur_v4.clone();
                 if *self.active_host.read().unwrap() == "10.126.127.1" && tcp_reachable("10.126.126.1", cfg.sync_port, 600) {
-                    *self.active_writer.lock().unwrap() = None;
+                    self.close_active_writer();
                 }
             }
 
@@ -883,7 +1115,7 @@ impl SyncController {
                         let act_host = self.active_host.read().unwrap().clone();
                         if act_host == "10.126.127.1" {
                             if tcp_reachable("10.126.126.1", cfg.sync_port, 800) {
-                                *self.active_writer.lock().unwrap() = None;
+                                self.close_active_writer();
                                 continue;
                             }
                             let _ = self.send_safe(&serde_json::json!({"type":"ping"}), &[]);
@@ -967,7 +1199,6 @@ mod tests {
 
     #[test]
     fn test_cross_language_python_streamsync_interop() {
-        use crate::win32_media::{build_mic_packet, parse_mic_packet};
         let candidates = [
             std::env::var("USERPROFILE")
                 .map(|u| format!(r"{u}\Tools\StreamSync\stream_sync.py"))
@@ -980,11 +1211,7 @@ mod tests {
         else {
             return;
         };
-        let py_exe = if std::path::Path::new(r"E:\Anaconda3\python.exe").exists() {
-            r"E:\Anaconda3\python.exe"
-        } else {
-            "python"
-        };
+        let py_exe = std::env::var("PYTHON").unwrap_or_else(|_| "python".to_string());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let tok = "interop_tok_32".to_string();
@@ -1033,7 +1260,7 @@ seq,mp=ss.parse_mic_packet(bytes.fromhex('{rust_mic_hex}'), b'{tok}'); \
 assert seq==99 and mp==bytes([0x2A])*{MIC_FRAME_BYTES}; \
 print('INTEROP_PASS')"
         );
-        let out = Command::new(py_exe)
+        let out = Command::new(&py_exe)
             .args(["-c", &py_code])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -1043,5 +1270,272 @@ print('INTEROP_PASS')"
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && stdout.contains("INTEROP_PASS"), "stdout={stdout} stderr={stderr}");
         let _ = parse_mic_packet(&hex::decode(&rust_mic_hex).unwrap(), tok.as_bytes()).unwrap();
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        pred()
+    }
+
+    #[test]
+    fn test_loopback_host_client_e2e() {
+        let sync_port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral tcp");
+            l.local_addr().unwrap().port()
+        };
+        let mic_port = {
+            let u = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp");
+            u.local_addr().unwrap().port()
+        };
+        let apollo_log = std::env::temp_dir().join(format!(
+            "sl_loopback_apollo_{}_{}.log",
+            std::process::id(),
+            sync_port
+        ));
+        std::fs::write(&apollo_log, b"").expect("create apollo log");
+
+        let tok = "e2e_sync_token_2026_abcd".to_string();
+
+        let mut host_cfg = AppConfig::default();
+        host_cfg.mode = "host".to_string();
+        host_cfg.sync_port = sync_port;
+        host_cfg.mic_port = mic_port;
+        host_cfg.sync_token = tok.clone();
+        host_cfg.mic_enabled = true;
+        host_cfg.mic_gate_mode = "apollo".to_string();
+        host_cfg.mic_output_device = "__nonexistent_e2e_wave_out__".to_string();
+        host_cfg.apollo_log_path = apollo_log.to_string_lossy().to_string();
+        host_cfg.wg_exe = String::new();
+        host_cfg.wg_conf_path = String::new();
+        host_cfg.signaling_url = String::new();
+
+        // Probe OS clipboard writability BEFORE starting watchers so the probe write cannot race them.
+        let clip_writable = {
+            let mut probe = HashMap::new();
+            probe.insert("utf8".to_string(), b"sl_e2e_probe".to_vec());
+            write_clipboard("text", &probe)
+        };
+
+        let host_ctrl = SyncController::new(host_cfg.clone());
+        host_ctrl.start();
+        assert!(
+            wait_until(Duration::from_secs(3), || tcp_reachable("127.0.0.1", sync_port, 150)),
+            "host TCP listener did not come up"
+        );
+
+        // 1. Bad-token rejection over TCP
+        {
+            let mut bad = TcpStream::connect(("127.0.0.1", sync_port)).expect("connect bad");
+            let _ = bad.set_read_timeout(Some(Duration::from_secs(2)));
+            send_frame_json(&mut bad, &serde_json::json!({"type":"auth","token":"wrong_tok"}), &[]).unwrap();
+            assert!(recv_frame_json(&mut bad).is_err(), "bad token must be rejected");
+            assert!(!host_ctrl.snapshot_telemetry().sync_connected);
+        }
+
+        // 2. Valid auth -> auth_ok, ping -> pong, v6_sync -> pong/v6_ack, bidirectional clip frames
+        let mut raw_cli = TcpStream::connect(("127.0.0.1", sync_port)).expect("connect raw_cli");
+        let _ = raw_cli.set_read_timeout(Some(Duration::from_secs(3)));
+        send_frame_json(&mut raw_cli, &serde_json::json!({"type":"auth","token":tok}), &[]).unwrap();
+        let (auth_reply, _) = recv_frame_json(&mut raw_cli).expect("auth_ok reply");
+        assert_eq!(auth_reply["type"], "auth_ok");
+        assert_eq!(auth_reply["delayed_v6"], true);
+        assert_eq!(auth_reply["mic_active"], false);
+
+        send_frame_json(&mut raw_cli, &serde_json::json!({"type":"ping"}), &[]).unwrap();
+        let (pong_reply, _) = recv_frame_json(&mut raw_cli).expect("pong reply");
+        assert_eq!(pong_reply["type"], "pong");
+        assert_eq!(pong_reply["mic_active"], false);
+
+        send_frame_json(
+            &mut raw_cli,
+            &serde_json::json!({"type":"v6_sync","ipv6":"","force":false}),
+            &[],
+        )
+        .unwrap();
+        let (v6_reply, _) = recv_frame_json(&mut raw_cli).expect("v6_sync reply");
+        let v6_rtype = v6_reply.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            v6_rtype == "v6_ack" || v6_rtype == "pong",
+            "unexpected v6_sync reply: {v6_reply}"
+        );
+        if v6_rtype == "v6_ack" {
+            assert!(!v6_reply["ipv6"].as_str().unwrap_or("").is_empty());
+        }
+        assert_eq!(v6_reply["mic_active"], false);
+
+        // Host -> Client clip frame over live socket
+        let h2c_utf8 = b"StreamLink Host->Client E2E clip".to_vec();
+        let h2c_digest = hash_text_digest(&h2c_utf8);
+        let mut h2c_items = HashMap::new();
+        h2c_items.insert("utf8".to_string(), h2c_utf8.clone());
+        let (h2c_meta, h2c_pay) = pack_clipboard("text", &h2c_items, &h2c_digest).unwrap();
+        assert!(host_ctrl.send_safe(&h2c_meta, &h2c_pay));
+        let (rx_clip_meta, rx_clip_pay) = recv_frame_json(&mut raw_cli).expect("host->client clip");
+        assert_eq!(rx_clip_meta["type"], "clip");
+        assert_eq!(rx_clip_meta["sha256"], h2c_digest);
+        assert_eq!(unpack_clipboard(&rx_clip_meta, &rx_clip_pay)["utf8"], h2c_utf8);
+
+        // Client -> Host clip frame + ping barrier
+        let c2h_utf8 = b"StreamLink Client->Host E2E clip".to_vec();
+        let c2h_digest = hash_text_digest(&c2h_utf8);
+        let mut c2h_items = HashMap::new();
+        c2h_items.insert("utf8".to_string(), c2h_utf8);
+        let (c2h_meta, c2h_pay) = pack_clipboard("text", &c2h_items, &c2h_digest).unwrap();
+        send_frame_json(&mut raw_cli, &c2h_meta, &c2h_pay).unwrap();
+        send_frame_json(&mut raw_cli, &serde_json::json!({"type":"ping"}), &[]).unwrap();
+        let (pong2, _) = recv_frame_json(&mut raw_cli).expect("post-clip pong");
+        assert_eq!(pong2["type"], "pong");
+
+        // 3. Spin up real Client SyncController while raw_cli is still open:
+        //    verifies old-socket disconnect does NOT clobber newer client's active_writer/sync_connected!
+        let mut client_cfg = AppConfig::default();
+        client_cfg.mode = "client".to_string();
+        client_cfg.host_targets = vec!["127.0.0.1".to_string()];
+        client_cfg.sync_port = sync_port;
+        client_cfg.mic_port = mic_port;
+        client_cfg.sync_token = tok.clone();
+        client_cfg.mic_enabled = true;
+        client_cfg.mic_gate_mode = "apollo".to_string();
+        client_cfg.wg_exe = String::new();
+        client_cfg.wg_conf_path = String::new();
+        client_cfg.signaling_url = String::new();
+
+        let client_ctrl = SyncController::new(client_cfg);
+        client_ctrl.start();
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                client_ctrl.snapshot_telemetry().sync_connected
+                    && host_ctrl.snapshot_telemetry().sync_connected
+            }),
+            "client and host controllers did not connect"
+        );
+        drop(raw_cli);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            host_ctrl.snapshot_telemetry().sync_connected,
+            "old disconnected socket must not clear newer client's sync_connected"
+        );
+        assert!(
+            host_ctrl.active_writer.lock().unwrap().is_some(),
+            "old disconnected socket must not clear newer client's active_writer"
+        );
+
+        // 4. Bidirectional clip delivery between real Client and Host SyncControllers
+        let c2h_utf8_2 = b"Controller Client->Host clip".to_vec();
+        let c2h_digest_2 = hash_text_digest(&c2h_utf8_2);
+        let mut c2h_items_2 = HashMap::new();
+        c2h_items_2.insert("utf8".to_string(), c2h_utf8_2);
+        let (c2h_meta_2, c2h_pay_2) = pack_clipboard("text", &c2h_items_2, &c2h_digest_2).unwrap();
+        assert!(client_ctrl.send_safe(&c2h_meta_2, &c2h_pay_2));
+        if clip_writable {
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    *host_ctrl.last_hash.lock().unwrap() == c2h_digest_2
+                }),
+                "host did not apply client->host clipboard frame"
+            );
+        }
+
+        let h2c_utf8_2 = b"Controller Host->Client clip".to_vec();
+        let h2c_digest_2 = hash_text_digest(&h2c_utf8_2);
+        let mut h2c_items_2 = HashMap::new();
+        h2c_items_2.insert("utf8".to_string(), h2c_utf8_2);
+        let (h2c_meta_2, h2c_pay_2) = pack_clipboard("text", &h2c_items_2, &h2c_digest_2).unwrap();
+        assert!(host_ctrl.send_safe(&h2c_meta_2, &h2c_pay_2));
+        if clip_writable {
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    *client_ctrl.last_hash.lock().unwrap() == h2c_digest_2
+                }),
+                "client did not apply host->client clipboard frame"
+            );
+        }
+
+        // 5. Real mic_gate propagation via Apollo log watcher (Host -> Client)
+        std::fs::write(&apollo_log, b"[2026] CLIENT CONNECTED\n").unwrap();
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                host_ctrl.snapshot_telemetry().mic_gate_active
+                    && client_ctrl.snapshot_telemetry().mic_gate_active
+            }),
+            "mic_gate=true did not propagate from host to client"
+        );
+        std::fs::write(&apollo_log, b"[2026] CLIENT CONNECTED\n[2026] CLIENT DISCONNECTED\n").unwrap();
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                !host_ctrl.snapshot_telemetry().mic_gate_active
+                    && !client_ctrl.snapshot_telemetry().mic_gate_active
+            }),
+            "mic_gate=false did not propagate from host to client"
+        );
+
+        // 6. UDP SM16 mic packet delivery + bad-token rejection
+        std::thread::sleep(Duration::from_millis(120));
+        host_ctrl.mic_rms.store(0, Ordering::Relaxed);
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("bind test udp");
+        let speech: Vec<u8> = [3000i16; MIC_FRAME_BYTES / 2]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let bad_pkt = build_mic_packet(b"invalid_mic_token", 1, &speech);
+        udp.send_to(&bad_pkt, ("127.0.0.1", mic_port)).unwrap();
+        std::thread::sleep(Duration::from_millis(180));
+        assert_eq!(
+            host_ctrl.snapshot_telemetry().mic_rms,
+            0,
+            "UDP SM16 packet with bad token must be rejected"
+        );
+
+        let good_pkt = build_mic_packet(tok.as_bytes(), 2, &speech);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                let _ = udp.send_to(&good_pkt, ("127.0.0.1", mic_port));
+                host_ctrl.snapshot_telemetry().mic_rms >= 2500
+            }),
+            "valid UDP SM16 packet was not received by host mic receiver"
+        );
+
+        // 7. Dynamic client mic target routing (live connected check + deterministic stopped-controller transitions)
+        assert_eq!(client_ctrl.resolve_client_mic_target_ip(), "127.0.0.1");
+        let static_cli = SyncController::new(AppConfig::default());
+        assert_eq!(static_cli.resolve_client_mic_target_ip(), "10.126.127.1");
+        static_cli.telemetry.write().unwrap().rtt_126_ms = Some(25);
+        assert_eq!(static_cli.resolve_client_mic_target_ip(), "10.126.126.1");
+        *static_cli.active_host.write().unwrap() = "10.126.126.1".to_string();
+        static_cli.telemetry.write().unwrap().rtt_126_ms = None;
+        assert_eq!(static_cli.resolve_client_mic_target_ip(), "10.126.126.1");
+        static_cli.telemetry.write().unwrap().rtt_127_ms = Some(9);
+        assert_eq!(static_cli.resolve_client_mic_target_ip(), "10.126.127.1");
+
+        // 8. Per-generation stop flag stays permanently true after restart() and host reclaims port
+        let gen1_stop = Arc::clone(&host_ctrl.current_stop.lock().unwrap());
+        assert!(!gen1_stop.load(Ordering::Relaxed));
+        host_ctrl.restart(host_cfg);
+        assert!(
+            gen1_stop.load(Ordering::Relaxed),
+            "previous generation stop flag must remain permanently true after restart"
+        );
+        let gen2_stop = Arc::clone(&host_ctrl.current_stop.lock().unwrap());
+        assert!(!gen2_stop.load(Ordering::Relaxed));
+        assert!(!Arc::ptr_eq(&gen1_stop, &gen2_stop));
+        assert!(
+            wait_until(Duration::from_secs(3), || tcp_reachable("127.0.0.1", sync_port, 150)),
+            "restarted host did not reclaim sync port"
+        );
+        assert!(
+            !host_ctrl.snapshot_telemetry().external_sync_detected,
+            "restarted host must not falsely enter external sync mode"
+        );
+
+        client_ctrl.stop_all();
+        host_ctrl.stop_all();
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = std::fs::remove_file(&apollo_log);
     }
 }

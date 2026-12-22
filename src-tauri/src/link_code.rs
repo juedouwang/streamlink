@@ -30,8 +30,16 @@ fn is_global_v4(ip: Ipv4Addr) -> bool {
     {
         return false;
     }
+    // "This network" 0.0.0.0/8 (RFC 1122)
+    if o[0] == 0 {
+        return false;
+    }
     // CGNAT 100.64.0.0/10
     if o[0] == 100 && (o[1] & 0xC0) == 64 {
+        return false;
+    }
+    // IETF Protocol Assignments 192.0.0.0/24
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
         return false;
     }
     // Benchmarking 198.18.0.0/15 (Clash Fake-IP range)
@@ -145,8 +153,27 @@ pub fn format_endpoint(ip: &str, port: u16) -> Result<String, String> {
 }
 
 pub fn is_ipv4_endpoint(ep: &str) -> bool {
-    let s = ep.trim();
-    !s.is_empty() && s.contains(':') && !s.starts_with('[')
+    ep.trim().parse::<std::net::SocketAddrV4>().is_ok()
+}
+
+pub fn escape_toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn render_wg_host_conf(
@@ -253,20 +280,26 @@ pub fn render_easytier_conf(
         }
     }
 
+    let esc_hostname = escape_toml_basic_string(hostname);
+    let esc_vip = escape_toml_basic_string(vip_cidr);
+    let esc_net_name = escape_toml_basic_string(network_name);
+    let esc_net_secret = escape_toml_basic_string(network_secret);
+
     // Never emit udp://[::]:11010 — EasyTier Windows auto-dual-stacks 0.0.0.0:11010 (Pitfall 7)
     let mut out = format!(
-        "hostname = \"{hostname}\"\n\
-         ipv4 = \"{vip_cidr}\"\n\
+        "hostname = \"{esc_hostname}\"\n\
+         ipv4 = \"{esc_vip}\"\n\
          listeners = [\n\
          \x20   \"udp://0.0.0.0:11010\",\n\
          \x20   \"tcp://0.0.0.0:11010\",\n\
          ]\n\n\
          [network_identity]\n\
-         network_name = \"{network_name}\"\n\
-         network_secret = \"{network_secret}\"\n"
+         network_name = \"{esc_net_name}\"\n\
+         network_secret = \"{esc_net_secret}\"\n"
     );
     for u in peers {
-        out.push_str(&format!("\n[[peer]]\nuri = \"{u}\"\n"));
+        let esc_u = escape_toml_basic_string(&u);
+        out.push_str(&format!("\n[[peer]]\nuri = \"{esc_u}\"\n"));
     }
     out.push_str(
         "\n[flags]\n\
@@ -289,12 +322,16 @@ pub fn persist_wg_conf_endpoint(conf_path: &str, new_ip: &str, wg_port: u16) -> 
     }
     let endpoint = format_endpoint(new_ip, wg_port)?;
     let raw = std::fs::read_to_string(path).map_err(|e| format!("Read wg conf failed: {e}"))?;
-    let normalized = raw.replace("\r\n", "\n");
+    let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut found = false;
     let mut out_lines: Vec<String> = Vec::new();
     for line in normalized.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("Endpoint") && trimmed[8..].trim_start().starts_with('=') {
+        let is_endpoint = line
+            .trim_start()
+            .split_once('=')
+            .map(|(k, _)| k.trim().eq_ignore_ascii_case("Endpoint"))
+            .unwrap_or(false);
+        if is_endpoint {
             out_lines.push(format!("Endpoint = {endpoint}"));
             found = true;
         } else {
@@ -307,10 +344,14 @@ pub fn persist_wg_conf_endpoint(conf_path: &str, new_ip: &str, wg_port: u16) -> 
         let mut did_insert = false;
         for line in &out_lines {
             let t = line.trim();
-            if t == "[Peer]" {
+            if t.eq_ignore_ascii_case("[Peer]") {
                 in_peer = true;
             }
-            if in_peer && !did_insert && t.starts_with("PersistentKeepalive") {
+            let is_keepalive = t
+                .split_once('=')
+                .map(|(k, _)| k.trim().eq_ignore_ascii_case("PersistentKeepalive"))
+                .unwrap_or(false);
+            if in_peer && !did_insert && is_keepalive {
                 inserted.push(format!("Endpoint = {endpoint}"));
                 did_insert = true;
             }
@@ -322,7 +363,14 @@ pub fn persist_wg_conf_endpoint(conf_path: &str, new_ip: &str, wg_port: u16) -> 
         out_lines = inserted;
     }
     let new_txt = out_lines.join("\n") + "\n";
-    if new_txt != normalized {
+    if new_txt != raw {
+        let tmp_path = path.with_extension(format!("conf.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp_path, new_txt.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_ok() {
+                return Ok(true);
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
         std::fs::write(path, new_txt.as_bytes()).map_err(|e| format!("Write wg conf failed: {e}"))?;
         return Ok(true);
     }
@@ -332,6 +380,7 @@ pub fn persist_wg_conf_endpoint(conf_path: &str, new_ip: &str, wg_port: u16) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::DEFAULT_PUBLIC_ET_PEERS;
 
     fn sample_payload() -> LinkCodePayload {
         LinkCodePayload {
@@ -351,7 +400,7 @@ mod tests {
             sync_token: "synctok123".to_string(),
             mic_port: 51822,
             mic_enabled: true,
-            et_peers: vec!["tcp://public.easytier.top:11010".to_string()],
+            et_peers: vec![DEFAULT_PUBLIC_ET_PEERS[0].to_string()],
             signaling_url: String::new(),
         }
     }
@@ -384,6 +433,7 @@ mod tests {
         assert!(c_conf.contains("Endpoint = [2400:3200::1]:51820"));
         assert!(c_conf.contains("PersistentKeepalive = 20"));
 
+        let peer0 = DEFAULT_PUBLIC_ET_PEERS[0].to_string();
         let et = render_easytier_conf(
             "home-pc",
             "10.126.126.2/24",
@@ -391,12 +441,34 @@ mod tests {
             "sec",
             "1.1.1.1",
             "2400:3200::1",
-            &["tcp://public.easytier.top:11010".to_string()],
+            std::slice::from_ref(&peer0),
         );
         assert!(et.contains("udp://0.0.0.0:11010"));
         assert!(!et.contains("[::]"), "must never bind [::]:11010 on Windows");
-        assert!(et.contains("tcp://public.easytier.top:11010"));
+        assert!(et.contains(&peer0));
         assert!(et.contains("dev_name = \"easytier0\""));
+    }
+
+    #[test]
+    fn test_render_easytier_conf_escapes_toml_strings() {
+        let et = render_easytier_conf(
+            "My \"GPU\"\\PC\nLine2\t\x07",
+            "10.126.126.1/24",
+            "net\"name\\1",
+            "sec\"ret\r\n",
+            "",
+            "",
+            &[
+                "tcp://node.example:11010".to_string(),
+                "tcp://node.example:11010".to_string(),
+                "tcp://bad\"quote\\peer:11010".to_string(),
+            ],
+        );
+        assert!(et.contains(r#"hostname = "My \"GPU\"\\PC\nLine2\t\u0007""#));
+        assert!(et.contains(r#"network_name = "net\"name\\1""#));
+        assert!(et.contains(r#"network_secret = "sec\"ret\r\n""#));
+        assert!(et.contains(r#"uri = "tcp://bad\"quote\\peer:11010""#));
+        assert_eq!(et.matches("tcp://node.example:11010").count(), 1);
     }
 
     #[test]
@@ -413,18 +485,45 @@ mod tests {
         let updated = std::fs::read_to_string(&path).unwrap();
         assert!(updated.contains("Endpoint = [2400:3200::1]:51820"));
         assert!(!updated.contains("1.1.1.1"));
+
+        // Second call with identical endpoint must be a no-op
+        let changed_again = persist_wg_conf_endpoint(path.to_str().unwrap(), "2400:3200::1", 51820).unwrap();
+        assert!(!changed_again);
+
         assert!(persist_wg_conf_endpoint(path.to_str().unwrap(), "192.168.1.5", 51820).is_err());
+
+        // Host conf without Endpoint line (with CRLF + UTF-8 BOM) should insert Endpoint under [Peer]
+        let host_path = dir.join("wg_host.conf");
+        let host_conf = render_wg_host_conf("A==", "B==", "C==", 51820, None).replace('\n', "\r\n");
+        std::fs::write(&host_path, format!("\u{feff}{host_conf}")).unwrap();
+        let inserted = persist_wg_conf_endpoint(host_path.to_str().unwrap(), "2400:3200::1", 51820).unwrap();
+        assert!(inserted);
+        let host_after = std::fs::read_to_string(&host_path).unwrap();
+        assert!(!host_after.starts_with('\u{feff}'));
+        assert!(!host_after.contains("\r\n"));
+        assert!(host_after.contains("Endpoint = [2400:3200::1]:51820\nPersistentKeepalive = 20"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_is_global_ip_rejects_non_global() {
+    fn test_is_global_ip_and_ipv4_endpoint() {
         assert!(!is_global_ip("2001:db8::1".parse().unwrap()));
         assert!(!is_global_ip("fe80::1".parse().unwrap()));
         assert!(!is_global_ip("fdfe:dcba:9876::1".parse().unwrap()));
+        assert!(!is_global_ip("::1".parse().unwrap()));
         assert!(!is_global_ip("198.18.0.1".parse().unwrap()));
         assert!(!is_global_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_global_ip("0.1.2.3".parse().unwrap()));
+        assert!(!is_global_ip("192.0.0.1".parse().unwrap()));
+        assert!(!is_global_ip("240.0.0.1".parse().unwrap()));
         assert!(is_global_ip("2400:3200::1".parse().unwrap()));
         assert!(is_global_ip("223.5.5.5".parse().unwrap()));
+
+        assert!(is_ipv4_endpoint("223.5.5.5:51820"));
+        assert!(!is_ipv4_endpoint("[2400:3200::1]:51820"));
+        assert!(!is_ipv4_endpoint("2400:3200::1"));
+        assert!(!is_ipv4_endpoint("(none)"));
+        assert!(!is_ipv4_endpoint(""));
     }
 }

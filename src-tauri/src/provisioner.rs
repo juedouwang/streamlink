@@ -3,8 +3,9 @@ use crate::link_code::{
     render_easytier_conf, render_wg_client_conf, render_wg_host_conf,
 };
 use crate::models::{
-    save_config, streamlink_data_dir, AppConfig, ClientSetupOptions, HostSetupOptions,
-    LinkCodePayload, ProvisionProgress, DEFAULT_PUBLIC_ET_PEERS,
+    migrate_et_peers, save_config, streamlink_data_dir, AppConfig, ClientSetupOptions,
+    HostSetupOptions, LinkCodePayload, ProvisionProgress, DEFAULT_ET_DIRECT_DOMAINS,
+    DEFAULT_PUBLIC_ET_PEERS,
 };
 use crate::network_probe::{
     clash_verge_profiles_dir, fetch_direct_public_ip, find_apollo_exe, find_moonlight_exe,
@@ -35,8 +36,10 @@ pub const HOST_DOWNLOADS: &[DownloadSpec] = &[
         min_bytes: 5_000_000,
         urls: &[
             "https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe",
-            "https://ghfast.top/https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe",
             "https://gh-proxy.com/https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe",
+            "https://edgeone.gh-proxy.com/https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe",
+            "https://gh.dpik.top/https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe",
+            "https://wget.la/https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe",
         ],
     },
     DownloadSpec {
@@ -55,8 +58,10 @@ pub const HOST_DOWNLOADS: &[DownloadSpec] = &[
         min_bytes: 5_000_000,
         urls: &[
             "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
-            "https://ghfast.top/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
             "https://gh-proxy.com/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+            "https://edgeone.gh-proxy.com/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+            "https://gh.dpik.top/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+            "https://wget.la/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
         ],
     },
     DownloadSpec {
@@ -78,8 +83,10 @@ pub const CLIENT_DOWNLOADS: &[DownloadSpec] = &[
         min_bytes: 5_000_000,
         urls: &[
             "https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightSetup-6.2.0.exe",
-            "https://ghfast.top/https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightSetup-6.2.0.exe",
             "https://gh-proxy.com/https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightSetup-6.2.0.exe",
+            "https://edgeone.gh-proxy.com/https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightSetup-6.2.0.exe",
+            "https://gh.dpik.top/https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightSetup-6.2.0.exe",
+            "https://wget.la/https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightSetup-6.2.0.exe",
         ],
     },
     DownloadSpec {
@@ -98,8 +105,10 @@ pub const CLIENT_DOWNLOADS: &[DownloadSpec] = &[
         min_bytes: 5_000_000,
         urls: &[
             "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
-            "https://ghfast.top/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
             "https://gh-proxy.com/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+            "https://edgeone.gh-proxy.com/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+            "https://gh.dpik.top/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+            "https://wget.la/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
         ],
     },
 ];
@@ -191,19 +200,22 @@ pub fn patch_clash_verge_in_dir(profiles_dir: &Path) -> Result<Vec<String>, Stri
 
     let script_path = profiles_dir.join("Script.js");
     let existing_script = std::fs::read_to_string(&script_path).unwrap_or_default();
-    let required_rules = [
-        "IP-CIDR,10.126.126.0/24,DIRECT,no-resolve",
-        "IP-CIDR,10.126.127.0/24,DIRECT,no-resolve",
-        "DOMAIN-SUFFIX,easytier.cn,DIRECT",
-        "DOMAIN-SUFFIX,easytier.top,DIRECT",
-        "PROCESS-NAME,wireguard.exe,DIRECT",
-        "PROCESS-NAME,easytier-core.exe,DIRECT",
-        "PROCESS-NAME,sunshine.exe,DIRECT",
-        "PROCESS-NAME,apollo.exe,DIRECT",
-        "PROCESS-NAME,Moonlight.exe,DIRECT",
-        "PROCESS-NAME,streamlink.exe,DIRECT",
+    let mut required_rules: Vec<String> = vec![
+        "IP-CIDR,10.126.126.0/24,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,10.126.127.0/24,DIRECT,no-resolve".to_string(),
     ];
-    let already_has_all = required_rules.iter().all(|r| existing_script.contains(r));
+    for domain in DEFAULT_ET_DIRECT_DOMAINS {
+        required_rules.push(format!("DOMAIN-SUFFIX,{domain},DIRECT"));
+    }
+    required_rules.extend([
+        "PROCESS-NAME,wireguard.exe,DIRECT".to_string(),
+        "PROCESS-NAME,easytier-core.exe,DIRECT".to_string(),
+        "PROCESS-NAME,sunshine.exe,DIRECT".to_string(),
+        "PROCESS-NAME,apollo.exe,DIRECT".to_string(),
+        "PROCESS-NAME,Moonlight.exe,DIRECT".to_string(),
+        "PROCESS-NAME,streamlink.exe,DIRECT".to_string(),
+    ]);
+    let already_has_all = required_rules.iter().all(|r| existing_script.contains(r.as_str()));
     if !already_has_all {
         if script_path.exists() {
             let _ = std::fs::copy(&script_path, profiles_dir.join("Script.js.streamlink.bak"));
@@ -222,13 +234,19 @@ pub fn patch_clash_verge_in_dir(profiles_dir: &Path) -> Result<Vec<String>, Stri
                 rules_js.join(",\n")
             )
         } else {
-            // Wrap existing main cleanly without breaking user rules
-            let renamed = existing_script.replacen("function main(", "function _prevStreamLinkMain(", 1);
+            // Wrap existing main cleanly without breaking user rules or colliding with prior wrappers
+            let mut prev_fn = "_prevStreamLinkMain".to_string();
+            let mut idx = 2usize;
+            while existing_script.contains(&prev_fn) {
+                prev_fn = format!("_prevStreamLinkMain{idx}");
+                idx += 1;
+            }
+            let renamed = existing_script.replacen("function main(", &format!("function {prev_fn}("), 1);
             format!(
                 "{renamed}\n\
                  // StreamLink direct bypass wrapper\n\
                  function main(config, profileName) {{\n\
-                 \x20 config = _prevStreamLinkMain(config, profileName);\n\
+                 \x20 config = {prev_fn}(config, profileName);\n\
                  \x20 const slRules = [\n\
                  {}\n\
                  \x20 ];\n\
@@ -249,6 +267,15 @@ pub fn patch_local_clash_verge() -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     };
     patch_clash_verge_in_dir(&dir)
+}
+
+/// Escape a string for safe interpolation inside a PowerShell single-quoted literal `'...'`.
+pub fn ps_escape_single_quoted(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn ps_escape_path(p: &Path) -> String {
+    ps_escape_single_quoted(&p.display().to_string())
 }
 
 fn core_audio_cs_snippet() -> &'static str {
@@ -297,6 +324,33 @@ pub fn build_host_provision_script(
     let wg_stage = staging_dir.join("wg_v6.conf");
     let et_stage = staging_dir.join("et_config.toml");
 
+    let apollo_esc = ps_escape_path(&apollo_msi_exe);
+    let wg_msi_esc = ps_escape_path(&wg_msi);
+    let et_zip_esc = ps_escape_path(&et_zip);
+    let vb_zip_esc = ps_escape_path(&vb_zip);
+    let wg_stage_esc = ps_escape_path(&wg_stage);
+    let et_stage_esc = ps_escape_path(&et_stage);
+    let wg_conf_dest = if cfg.wg_conf_path.trim().is_empty() {
+        r"C:\Tools\WireGuard\wg_v6.conf"
+    } else {
+        cfg.wg_conf_path.trim()
+    };
+    let wg_conf_dest_esc = ps_escape_single_quoted(wg_conf_dest);
+    let wg_iface = if cfg.wg_interface.trim().is_empty() {
+        "wg_v6"
+    } else {
+        cfg.wg_interface.trim()
+    };
+    let wg_iface_esc = ps_escape_single_quoted(wg_iface);
+    let et_dir = if cfg.et_dir.trim().is_empty() {
+        r"C:\Tools\EasyTier"
+    } else {
+        cfg.et_dir.trim()
+    };
+    let et_dir_esc = ps_escape_single_quoted(et_dir);
+    let exe_esc = ps_escape_path(streamlink_exe);
+    let exe_dir_esc = ps_escape_path(streamlink_exe.parent().unwrap_or(Path::new(".")));
+
     let dd_opt = if cfg.host_display_mode == "keep_physical" {
         "ensure_primary"
     } else {
@@ -344,7 +398,7 @@ if ($curRender -match 'CABLE|VB-Audio' -or -not $curRender) {{\n\
 Remove-NetFirewallRule -DisplayName 'StreamSync-Mic-UDP-{}' -EA 0\n\
 New-NetFirewallRule -DisplayName 'StreamSync-Mic-UDP-{}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort {} -RemoteAddress @('10.126.127.0/24','10.126.126.0/24') -Profile Any | Out-Null\n",
             core_audio_cs_snippet(),
-            vb_zip.display(),
+            vb_zip_esc,
             cfg.mic_port,
             cfg.mic_port,
             cfg.mic_port
@@ -366,13 +420,11 @@ if ($apolloBin) { Remove-NetFirewallRule -DisplayName 'Apollo-StreamLink-VLAN' -
 
     let auto_task = if cfg.auto_start {
         format!(
-            "$act = New-ScheduledTaskAction -Execute '{}' -Argument '--tray' -WorkingDirectory '{}'\n\
+            "$act = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '--tray' -WorkingDirectory '{exe_dir_esc}'\n\
 $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\n\
 $pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\n\
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\n\
-Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n",
-            streamlink_exe.display(),
-            streamlink_exe.parent().unwrap_or(Path::new(".")).display()
+Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n"
         )
     } else {
         "Unregister-ScheduledTask -TaskName 'StreamLinkAutoStart' -Confirm:$false -EA 0\n".to_string()
@@ -382,56 +434,65 @@ Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $tr
         "$ErrorActionPreference = 'Continue'\n\
 # 1. Apollo Host\n\
 $apolloBin = (Get-ChildItem 'C:\\Program Files\\Apollo','C:\\Program Files\\Sunshine' -Filter '*.exe' -EA 0 | Where-Object {{ $_.Name -in @('sunshine.exe','apollo.exe') }} | Select-Object -First 1).FullName\n\
-if (-not $apolloBin -and (Test-Path '{}')) {{\n\
-    Start-Process -FilePath '{}' -ArgumentList '/S' -Wait\n\
+if (-not $apolloBin -and (Test-Path '{apollo_esc}')) {{\n\
+    Start-Process -FilePath '{apollo_esc}' -ArgumentList '/S' -Wait\n\
     Start-Sleep -Seconds 3\n\
     $apolloBin = (Get-ChildItem 'C:\\Program Files\\Apollo','C:\\Program Files\\Sunshine' -Filter '*.exe' -EA 0 | Where-Object {{ $_.Name -in @('sunshine.exe','apollo.exe') }} | Select-Object -First 1).FullName\n\
 }}\n\
 $apCfg = 'C:\\Program Files\\Apollo\\config\\sunshine.conf'\n\
-if (Test-Path (Split-Path $apCfg)) {{\n\
+$apDir = Split-Path -Parent $apCfg\n\
+if (Test-Path 'C:\\Program Files\\Apollo') {{ New-Item -ItemType Directory -Force -Path $apDir | Out-Null }}\n\
+if (Test-Path $apDir) {{\n\
     $raw = if (Test-Path $apCfg) {{ Get-Content $apCfg -Raw -Encoding UTF8 }} else {{ '' }}\n\
-    $pairs = @{{ 'dd_configuration_option' = '{}'; 'headless_mode' = '{}' }}\n\
+    if ($null -eq $raw) {{ $raw = '' }}\n\
+    $pairs = @{{ 'dd_configuration_option' = '{dd_opt}'; 'headless_mode' = '{headless_val}' }}\n\
     foreach ($k in $pairs.Keys) {{\n\
         $v = $pairs[$k]\n\
         if ($raw -match \"(?m)^$k\\s*=\") {{ $raw = [regex]::Replace($raw, \"(?m)^$k\\s*=.*$\", \"$k = $v\") }} else {{ $raw = $raw.TrimEnd() + \"`n$k = $v`n\" }}\n\
     }}\n\
     [System.IO.File]::WriteAllText($apCfg, $raw.Replace(\"`r`n\", \"`n\"), (New-Object System.Text.UTF8Encoding $false))\n\
 }}\n\
-Get-Service | Where-Object {{ $_.Name -match 'apollo|sunshine' }} | ForEach-Object {{ Start-Service $_.Name -EA 0 }}\n\
+Get-Service | Where-Object {{ $_.Name -match 'apollo|sunshine' }} | ForEach-Object {{ Restart-Service $_.Name -Force -EA 0 }}\n\
 \n\
 # 2. Firewall Isolation\n\
-{}\
-Remove-NetFirewallRule -DisplayName 'StreamSync-VLAN-TCP-{}' -EA 0\n\
-New-NetFirewallRule -DisplayName 'StreamSync-VLAN-TCP-{}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {} -RemoteAddress @('10.126.126.0/24','10.126.127.0/24') -Profile Any | Out-Null\n\
+{apollo_fw_block}\
+Remove-NetFirewallRule -DisplayName 'StreamSync-VLAN-TCP-{sync_port}' -EA 0\n\
+New-NetFirewallRule -DisplayName 'StreamSync-VLAN-TCP-{sync_port}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {sync_port} -RemoteAddress @('10.126.126.0/24','10.126.127.0/24') -Profile Any | Out-Null\n\
 \n\
 # 3. WireGuard Tunnel\n\
 $wgExe = 'C:\\Program Files\\WireGuard\\wireguard.exe'\n\
-if (-not (Test-Path $wgExe) -and (Test-Path '{}')) {{\n\
-    Start-Process msiexec.exe -ArgumentList '/i','{}','/qn','DO_NOT_LAUNCH=1' -Wait\n\
+if (-not (Test-Path $wgExe) -and (Test-Path '{wg_msi_esc}')) {{\n\
+    Start-Process msiexec.exe -ArgumentList '/i','\"{wg_msi_esc}\"','/qn','DO_NOT_LAUNCH=1' -Wait\n\
     Start-Sleep -Seconds 2\n\
 }}\n\
-New-Item -ItemType Directory -Force -Path 'C:\\Tools\\WireGuard' | Out-Null\n\
-Copy-Item '{}' 'C:\\Tools\\WireGuard\\wg_v6.conf' -Force\n\
-Remove-NetFirewallRule -DisplayName 'WireGuard-UDP-{}' -EA 0\n\
-New-NetFirewallRule -DisplayName 'WireGuard-UDP-{}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort {} -Profile Any | Out-Null\n\
+$wgConfDest = '{wg_conf_dest_esc}'\n\
+$wgDir = Split-Path -Parent $wgConfDest\n\
+if ($wgDir) {{ New-Item -ItemType Directory -Force -Path $wgDir | Out-Null }}\n\
+Copy-Item '{wg_stage_esc}' $wgConfDest -Force\n\
+Remove-NetFirewallRule -DisplayName 'WireGuard-UDP-{wg_port}' -EA 0\n\
+New-NetFirewallRule -DisplayName 'WireGuard-UDP-{wg_port}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort {wg_port} -Profile Any | Out-Null\n\
 Remove-NetFirewallRule -DisplayName 'WireGuard-VLAN-ICMP' -EA 0\n\
 New-NetFirewallRule -DisplayName 'WireGuard-VLAN-ICMP' -Direction Inbound -Action Allow -Protocol ICMPv4 -RemoteAddress '10.126.127.0/24' -Profile Any | Out-Null\n\
 if (Test-Path $wgExe) {{\n\
-    & $wgExe /uninstalltunnelservice '{}' 2>&1 | Out-Null\n\
-    Start-Sleep -Seconds 1\n\
-    & $wgExe /installtunnelservice 'C:\\Tools\\WireGuard\\wg_v6.conf'\n\
+    if (Get-Service 'WireGuardTunnel${wg_iface_esc}' -EA 0) {{\n\
+        & $wgExe /uninstalltunnelservice '{wg_iface_esc}' 2>&1 | Out-Null\n\
+        $global:LASTEXITCODE = 0\n\
+        for ($w = 0; $w -lt 10; $w++) {{ if (-not (Get-Service 'WireGuardTunnel${wg_iface_esc}' -EA 0)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
+        Start-Sleep -Seconds 1\n\
+    }}\n\
+    & $wgExe /installtunnelservice $wgConfDest\n\
     Start-Sleep -Seconds 2\n\
 }}\n\
 \n\
 # 4. EasyTier Control Tunnel\n\
-$etDir = '{}'\n\
+$etDir = '{et_dir_esc}'\n\
 New-Item -ItemType Directory -Force -Path $etDir | Out-Null\n\
-if (-not (Test-Path (Join-Path $etDir 'easytier-core.exe')) -and (Test-Path '{}')) {{\n\
-    Expand-Archive -Force '{}' (Join-Path $etDir '_tmp')\n\
+if (-not (Test-Path (Join-Path $etDir 'easytier-core.exe')) -and (Test-Path '{et_zip_esc}')) {{\n\
+    Expand-Archive -Force '{et_zip_esc}' (Join-Path $etDir '_tmp')\n\
     Get-ChildItem (Join-Path $etDir '_tmp') -Recurse -File | Copy-Item -Destination $etDir -Force\n\
     Remove-Item -Recurse -Force (Join-Path $etDir '_tmp')\n\
 }}\n\
-Copy-Item '{}' (Join-Path $etDir 'config.toml') -Force\n\
+Copy-Item '{et_stage_esc}' (Join-Path $etDir 'config.toml') -Force\n\
 foreach ($r in @('EasyTier-UDP-11010','EasyTier-TCP-11010','EasyTier-Core-In','EasyTier-VLAN-ICMP')) {{ Remove-NetFirewallRule -DisplayName $r -EA 0 }}\n\
 New-NetFirewallRule -DisplayName 'EasyTier-UDP-11010' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 11010 -Profile Any | Out-Null\n\
 New-NetFirewallRule -DisplayName 'EasyTier-TCP-11010' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 11010 -Profile Any | Out-Null\n\
@@ -441,6 +502,7 @@ $etCli = Join-Path $etDir 'easytier-cli.exe'\n\
 if (Test-Path $etCli) {{\n\
     & $etCli service stop 2>&1 | Out-Null\n\
     & $etCli service uninstall 2>&1 | Out-Null\n\
+    $global:LASTEXITCODE = 0\n\
     Start-Sleep -Seconds 1\n\
     & $etCli service install --core-path (Join-Path $etDir 'easytier-core.exe') --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
     Start-Sleep -Seconds 1\n\
@@ -448,31 +510,13 @@ if (Test-Path $etCli) {{\n\
 }}\n\
 \n\
 # 5. Virtual Mic (Optional)\n\
-{}\n\
+{mic_block}\n\
 # 6. AutoStart Task\n\
-{}\n\
+{auto_task}\n\
+$global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_HOST_PROVISION_OK'\n",
-        apollo_msi_exe.display(),
-        apollo_msi_exe.display(),
-        dd_opt,
-        headless_val,
-        apollo_fw_block,
-        cfg.sync_port,
-        cfg.sync_port,
-        cfg.sync_port,
-        wg_msi.display(),
-        wg_msi.display(),
-        wg_stage.display(),
-        cfg.wg_port,
-        cfg.wg_port,
-        cfg.wg_port,
-        cfg.wg_interface,
-        cfg.et_dir,
-        et_zip.display(),
-        et_zip.display(),
-        et_stage.display(),
-        mic_block,
-        auto_task
+        sync_port = cfg.sync_port,
+        wg_port = cfg.wg_port,
     )
 }
 
@@ -489,15 +533,39 @@ pub fn build_client_provision_script(
     let wg_stage = staging_dir.join("wg_v6.conf");
     let et_stage = staging_dir.join("et_config.toml");
 
+    let ml_esc = ps_escape_path(&ml_exe);
+    let wg_msi_esc = ps_escape_path(&wg_msi);
+    let et_zip_esc = ps_escape_path(&et_zip);
+    let wg_stage_esc = ps_escape_path(&wg_stage);
+    let et_stage_esc = ps_escape_path(&et_stage);
+    let wg_conf_dest = if cfg.wg_conf_path.trim().is_empty() {
+        r"C:\Tools\WireGuard\wg_v6.conf"
+    } else {
+        cfg.wg_conf_path.trim()
+    };
+    let wg_conf_dest_esc = ps_escape_single_quoted(wg_conf_dest);
+    let wg_iface = if cfg.wg_interface.trim().is_empty() {
+        "wg_v6"
+    } else {
+        cfg.wg_interface.trim()
+    };
+    let wg_iface_esc = ps_escape_single_quoted(wg_iface);
+    let et_dir = if cfg.et_dir.trim().is_empty() {
+        r"C:\Tools\EasyTier"
+    } else {
+        cfg.et_dir.trim()
+    };
+    let et_dir_esc = ps_escape_single_quoted(et_dir);
+    let exe_esc = ps_escape_path(streamlink_exe);
+    let exe_dir_esc = ps_escape_path(streamlink_exe.parent().unwrap_or(Path::new(".")));
+
     let auto_task = if cfg.auto_start {
         format!(
-            "$act = New-ScheduledTaskAction -Execute '{}' -Argument '--tray' -WorkingDirectory '{}'\n\
+            "$act = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '--tray' -WorkingDirectory '{exe_dir_esc}'\n\
 $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\n\
 $pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\n\
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\n\
-Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n",
-            streamlink_exe.display(),
-            streamlink_exe.parent().unwrap_or(Path::new(".")).display()
+Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n"
         )
     } else {
         "Unregister-ScheduledTask -TaskName 'StreamLinkAutoStart' -Confirm:$false -EA 0\n".to_string()
@@ -507,40 +575,47 @@ Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $tr
         "$ErrorActionPreference = 'Continue'\n\
 # 1. Disable temporary IPv6 privacy rotation so permanent global IPv6 stays stable\n\
 netsh interface ipv6 set privacy state=disabled 2>&1 | Out-Null\n\
+$global:LASTEXITCODE = 0\n\
 \n\
 # 2. Moonlight Client\n\
 $mlBin = 'C:\\Program Files\\Moonlight Game Streaming\\Moonlight.exe'\n\
-if (-not (Test-Path $mlBin) -and (Test-Path '{}')) {{\n\
-    Start-Process -FilePath '{}' -ArgumentList '/install','/quiet','/norestart' -Wait\n\
+if (-not (Test-Path $mlBin) -and (Test-Path '{ml_esc}')) {{\n\
+    Start-Process -FilePath '{ml_esc}' -ArgumentList '/install','/quiet','/norestart' -Wait\n\
     Start-Sleep -Seconds 2\n\
 }}\n\
 \n\
 # 3. WireGuard Tunnel\n\
 $wgExe = 'C:\\Program Files\\WireGuard\\wireguard.exe'\n\
-if (-not (Test-Path $wgExe) -and (Test-Path '{}')) {{\n\
-    Start-Process msiexec.exe -ArgumentList '/i','{}','/qn','DO_NOT_LAUNCH=1' -Wait\n\
+if (-not (Test-Path $wgExe) -and (Test-Path '{wg_msi_esc}')) {{\n\
+    Start-Process msiexec.exe -ArgumentList '/i','\"{wg_msi_esc}\"','/qn','DO_NOT_LAUNCH=1' -Wait\n\
     Start-Sleep -Seconds 2\n\
 }}\n\
-New-Item -ItemType Directory -Force -Path 'C:\\Tools\\WireGuard' | Out-Null\n\
-Copy-Item '{}' 'C:\\Tools\\WireGuard\\wg_v6.conf' -Force\n\
-Remove-NetFirewallRule -DisplayName 'WireGuard-UDP-{}' -EA 0\n\
-New-NetFirewallRule -DisplayName 'WireGuard-UDP-{}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort {} -Profile Any | Out-Null\n\
+$wgConfDest = '{wg_conf_dest_esc}'\n\
+$wgDir = Split-Path -Parent $wgConfDest\n\
+if ($wgDir) {{ New-Item -ItemType Directory -Force -Path $wgDir | Out-Null }}\n\
+Copy-Item '{wg_stage_esc}' $wgConfDest -Force\n\
+Remove-NetFirewallRule -DisplayName 'WireGuard-UDP-{wg_port}' -EA 0\n\
+New-NetFirewallRule -DisplayName 'WireGuard-UDP-{wg_port}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort {wg_port} -Profile Any | Out-Null\n\
 if (Test-Path $wgExe) {{\n\
-    & $wgExe /uninstalltunnelservice '{}' 2>&1 | Out-Null\n\
-    Start-Sleep -Seconds 1\n\
-    & $wgExe /installtunnelservice 'C:\\Tools\\WireGuard\\wg_v6.conf'\n\
+    if (Get-Service 'WireGuardTunnel${wg_iface_esc}' -EA 0) {{\n\
+        & $wgExe /uninstalltunnelservice '{wg_iface_esc}' 2>&1 | Out-Null\n\
+        $global:LASTEXITCODE = 0\n\
+        for ($w = 0; $w -lt 10; $w++) {{ if (-not (Get-Service 'WireGuardTunnel${wg_iface_esc}' -EA 0)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
+        Start-Sleep -Seconds 1\n\
+    }}\n\
+    & $wgExe /installtunnelservice $wgConfDest\n\
     Start-Sleep -Seconds 2\n\
 }}\n\
 \n\
 # 4. EasyTier Control Tunnel\n\
-$etDir = '{}'\n\
+$etDir = '{et_dir_esc}'\n\
 New-Item -ItemType Directory -Force -Path $etDir | Out-Null\n\
-if (-not (Test-Path (Join-Path $etDir 'easytier-core.exe')) -and (Test-Path '{}')) {{\n\
-    Expand-Archive -Force '{}' (Join-Path $etDir '_tmp')\n\
+if (-not (Test-Path (Join-Path $etDir 'easytier-core.exe')) -and (Test-Path '{et_zip_esc}')) {{\n\
+    Expand-Archive -Force '{et_zip_esc}' (Join-Path $etDir '_tmp')\n\
     Get-ChildItem (Join-Path $etDir '_tmp') -Recurse -File | Copy-Item -Destination $etDir -Force\n\
     Remove-Item -Recurse -Force (Join-Path $etDir '_tmp')\n\
 }}\n\
-Copy-Item '{}' (Join-Path $etDir 'config.toml') -Force\n\
+Copy-Item '{et_stage_esc}' (Join-Path $etDir 'config.toml') -Force\n\
 foreach ($r in @('EasyTier-UDP-11010','EasyTier-TCP-11010','EasyTier-Core-In')) {{ Remove-NetFirewallRule -DisplayName $r -EA 0 }}\n\
 New-NetFirewallRule -DisplayName 'EasyTier-UDP-11010' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 11010 -Profile Any | Out-Null\n\
 New-NetFirewallRule -DisplayName 'EasyTier-TCP-11010' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 11010 -Profile Any | Out-Null\n\
@@ -549,6 +624,7 @@ $etCli = Join-Path $etDir 'easytier-cli.exe'\n\
 if (Test-Path $etCli) {{\n\
     & $etCli service stop 2>&1 | Out-Null\n\
     & $etCli service uninstall 2>&1 | Out-Null\n\
+    $global:LASTEXITCODE = 0\n\
     Start-Sleep -Seconds 1\n\
     & $etCli service install --core-path (Join-Path $etDir 'easytier-core.exe') --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
     Start-Sleep -Seconds 1\n\
@@ -556,35 +632,172 @@ if (Test-Path $etCli) {{\n\
 }}\n\
 \n\
 # 5. AutoStart Task\n\
-{}\n\
+{auto_task}\n\
+$global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_CLIENT_PROVISION_OK'\n",
-        ml_exe.display(),
-        ml_exe.display(),
-        wg_msi.display(),
-        wg_msi.display(),
-        wg_stage.display(),
-        cfg.wg_port,
-        cfg.wg_port,
-        cfg.wg_port,
-        cfg.wg_interface,
-        cfg.et_dir,
-        et_zip.display(),
-        et_zip.display(),
-        et_stage.display(),
-        auto_task
+        wg_port = cfg.wg_port,
     )
+}
+
+/// Generate strictly ASCII PowerShell 5.1 lightweight re-apply script for refreshing Host Link Code
+/// (updates wg_v6.conf & EasyTier config.toml and restarts both Windows services without redownloading anything).
+pub fn build_host_reapply_script(staging_dir: &Path, cfg: &AppConfig) -> String {
+    let wg_stage = staging_dir.join("wg_v6.conf");
+    let et_stage = staging_dir.join("et_config.toml");
+
+    let wg_stage_esc = ps_escape_path(&wg_stage);
+    let et_stage_esc = ps_escape_path(&et_stage);
+    let wg_conf_dest = if cfg.wg_conf_path.trim().is_empty() {
+        r"C:\Tools\WireGuard\wg_v6.conf"
+    } else {
+        cfg.wg_conf_path.trim()
+    };
+    let wg_conf_dest_esc = ps_escape_single_quoted(wg_conf_dest);
+    let wg_iface = if cfg.wg_interface.trim().is_empty() {
+        "wg_v6"
+    } else {
+        cfg.wg_interface.trim()
+    };
+    let wg_iface_esc = ps_escape_single_quoted(wg_iface);
+    let et_dir = if cfg.et_dir.trim().is_empty() {
+        r"C:\Tools\EasyTier"
+    } else {
+        cfg.et_dir.trim()
+    };
+    let et_dir_esc = ps_escape_single_quoted(et_dir);
+
+    format!(
+        "$ErrorActionPreference = 'Continue'\n\
+# 1. Re-apply WireGuard Host config and restart tunnel service\n\
+$wgConfDest = '{wg_conf_dest_esc}'\n\
+$wgDir = Split-Path -Parent $wgConfDest\n\
+if ($wgDir) {{ New-Item -ItemType Directory -Force -Path $wgDir -ErrorAction Stop | Out-Null }}\n\
+Copy-Item '{wg_stage_esc}' $wgConfDest -Force -ErrorAction Stop\n\
+$wgExe = 'C:\\Program Files\\WireGuard\\wireguard.exe'\n\
+if (Test-Path $wgExe) {{\n\
+    if (Get-Service 'WireGuardTunnel${wg_iface_esc}' -EA 0) {{\n\
+        & $wgExe /uninstalltunnelservice '{wg_iface_esc}' 2>&1 | Out-Null\n\
+        $global:LASTEXITCODE = 0\n\
+        for ($w = 0; $w -lt 10; $w++) {{ if (-not (Get-Service 'WireGuardTunnel${wg_iface_esc}' -EA 0)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
+        Start-Sleep -Seconds 1\n\
+    }}\n\
+    & $wgExe /installtunnelservice $wgConfDest\n\
+    if ($LASTEXITCODE -ne 0) {{ throw \"WireGuard tunnel service reinstall failed (exit $LASTEXITCODE)\" }}\n\
+    Start-Sleep -Seconds 2\n\
+}}\n\
+\n\
+# 2. Re-apply EasyTier Host config and restart service\n\
+$etDir = '{et_dir_esc}'\n\
+New-Item -ItemType Directory -Force -Path $etDir -ErrorAction Stop | Out-Null\n\
+Copy-Item '{et_stage_esc}' (Join-Path $etDir 'config.toml') -Force -ErrorAction Stop\n\
+$etCli = Join-Path $etDir 'easytier-cli.exe'\n\
+$etCore = Join-Path $etDir 'easytier-core.exe'\n\
+if ((Test-Path $etCli) -and (Test-Path $etCore)) {{\n\
+    & $etCli service stop 2>&1 | Out-Null\n\
+    & $etCli service uninstall 2>&1 | Out-Null\n\
+    $global:LASTEXITCODE = 0\n\
+    Start-Sleep -Seconds 1\n\
+    & $etCli service install --core-path $etCore --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
+    if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service reinstall failed (exit $LASTEXITCODE)\" }}\n\
+    Start-Sleep -Seconds 1\n\
+    & $etCli service start\n\
+    if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXITCODE)\" }}\n\
+}}\n\
+$global:LASTEXITCODE = 0\n\
+Write-Host 'STREAMLINK_HOST_REAPPLY_OK'\n"
+    )
+}
+
+pub fn reapply_host_tunnels_elevated(cfg: &AppConfig) -> Result<(), String> {
+    let stage_dir = streamlink_data_dir().join("staging");
+    std::fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+
+    let wg_conf = render_wg_host_conf(
+        &cfg.wg_privkey,
+        &cfg.peer_wg_pubkey,
+        &cfg.wg_psk,
+        cfg.wg_port,
+        None,
+    );
+    std::fs::write(stage_dir.join("wg_v6.conf"), wg_conf.as_bytes())
+        .map_err(|e| format!("写入暂存 wg_v6.conf 失败: {e}"))?;
+
+    let et_conf = render_easytier_conf(
+        &cfg.display_name,
+        "10.126.126.1/24",
+        &cfg.et_network_name,
+        &cfg.et_network_secret,
+        "",
+        "",
+        &cfg.custom_et_peers,
+    );
+    std::fs::write(stage_dir.join("et_config.toml"), et_conf.as_bytes())
+        .map_err(|e| format!("写入暂存 et_config.toml 失败: {e}"))?;
+
+    let ps_txt = build_host_reapply_script(&stage_dir, cfg);
+    let ps1_path = stage_dir.join("reapply_host.ps1");
+    let marker = stage_dir.join("reapply_host.done");
+    std::fs::write(&ps1_path, ps_txt.as_bytes())
+        .map_err(|e| format!("写入重应用脚本失败: {e}"))?;
+
+    run_elevated_powershell_and_wait(&ps1_path, &marker, "REAPPLY_OK")
 }
 
 pub fn run_elevated_powershell_and_wait(ps1_path: &Path, marker_file: &Path, marker_token: &str) -> Result<(), String> {
     let _ = std::fs::remove_file(marker_file);
     let wrapper_path = ps1_path.with_extension("run.ps1");
-    let script_body = std::fs::read_to_string(ps1_path).map_err(|e| e.to_string())?;
+    let ps1_esc = ps_escape_path(ps1_path);
+    let marker_esc = ps_escape_path(marker_file);
+    let token_esc = ps_escape_single_quoted(marker_token);
     let wrapped = format!(
-        "{script_body}\n[System.IO.File]::WriteAllText('{}', '{}', (New-Object System.Text.UTF8Encoding $false))\n",
-        marker_file.display(),
-        marker_token
+        "$ErrorActionPreference = 'Continue'\n\
+         $global:LASTEXITCODE = 0\n\
+         try {{\n\
+         \x20   & '{ps1_esc}'\n\
+         \x20   if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{\n\
+         \x20       throw \"Script exited with code $LASTEXITCODE\"\n\
+         \x20   }}\n\
+         \x20   [System.IO.File]::WriteAllText('{marker_esc}', '{token_esc}', (New-Object System.Text.UTF8Encoding $false))\n\
+         }} catch {{\n\
+         \x20   $errMsg = 'ERR:' + $_.Exception.Message\n\
+         \x20   [System.IO.File]::WriteAllText('{marker_esc}', $errMsg, (New-Object System.Text.UTF8Encoding $false))\n\
+         \x20   Write-Error $errMsg\n\
+         \x20   exit 1\n\
+         }}\n"
     );
     std::fs::write(&wrapper_path, wrapped.as_bytes()).map_err(|e| e.to_string())?;
+
+    if crate::win32_media::is_admin() {
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&wrapper_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
+        let marker_content = std::fs::read_to_string(marker_file).unwrap_or_default();
+        if let Some(err) = marker_content.strip_prefix("ERR:") {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("管理员脚本执行失败: {}", err.trim())
+            } else {
+                format!("管理员脚本执行失败: {} ({stderr})", err.trim())
+            });
+        }
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(format!(
+                "管理员脚本返回非零退出码 ({:?}): {}",
+                out.status.code(),
+                detail
+            ));
+        }
+        if marker_content.trim() == marker_token {
+            return Ok(());
+        }
+        return Err("管理员脚本执行完成但未检测到成功标记".to_string());
+    }
 
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
     let file: Vec<u16> = "powershell.exe\0".encode_utf16().collect();
@@ -609,7 +822,10 @@ pub fn run_elevated_powershell_and_wait(ps1_path: &Path, marker_file: &Path, mar
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(240) {
         if let Ok(content) = std::fs::read_to_string(marker_file) {
-            if content.contains(marker_token) {
+            if let Some(err) = content.strip_prefix("ERR:") {
+                return Err(format!("管理员脚本执行失败: {}", err.trim()));
+            }
+            if content.trim() == marker_token {
                 return Ok(());
             }
         }
@@ -638,7 +854,12 @@ pub fn prepare_host_config(opts: &HostSetupOptions) -> Result<AppConfig, String>
     let et_peers = if opts.network_mode == "direct" {
         Vec::new()
     } else if !opts.custom_et_peers.is_empty() {
-        opts.custom_et_peers.clone()
+        let migrated = migrate_et_peers(opts.custom_et_peers.clone());
+        if migrated.is_empty() {
+            DEFAULT_PUBLIC_ET_PEERS.iter().map(|s| s.to_string()).collect()
+        } else {
+            migrated
+        }
     } else {
         DEFAULT_PUBLIC_ET_PEERS.iter().map(|s| s.to_string()).collect()
     };
@@ -693,7 +914,7 @@ pub fn prepare_client_config(opts: &ClientSetupOptions) -> Result<AppConfig, Str
     let mut cfg = AppConfig::default();
     cfg.mode = "client".to_string();
     cfg.display_name = p.host_name;
-    cfg.network_mode = p.network_mode;
+    cfg.network_mode = p.network_mode.clone();
     cfg.link_code = opts.link_code.trim().to_string();
     cfg.wg_privkey = p.client_wg_priv;
     cfg.wg_pubkey = p.client_wg_pub;
@@ -702,7 +923,11 @@ pub fn prepare_client_config(opts: &ClientSetupOptions) -> Result<AppConfig, Str
     cfg.wg_port = p.wg_port;
     cfg.et_network_name = p.et_name;
     cfg.et_network_secret = p.et_secret;
-    cfg.custom_et_peers = p.et_peers;
+    cfg.custom_et_peers = if p.network_mode == "direct" {
+        Vec::new()
+    } else {
+        migrate_et_peers(p.et_peers)
+    };
     cfg.sync_port = p.sync_port;
     cfg.sync_token = p.sync_token;
     cfg.mic_port = p.mic_port;
@@ -871,15 +1096,19 @@ pub fn apply_apollo_display_mode_elevated(mode: &str) -> Result<(), String> {
     let marker = stage_dir.join("set_apollo_display.done");
     let body = format!(
         "$apCfg = 'C:\\Program Files\\Apollo\\config\\sunshine.conf'\n\
-if (Test-Path (Split-Path $apCfg)) {{\n\
+$apDir = Split-Path -Parent $apCfg\n\
+if (Test-Path 'C:\\Program Files\\Apollo') {{ New-Item -ItemType Directory -Force -Path $apDir | Out-Null }}\n\
+if (Test-Path $apDir) {{\n\
     $raw = if (Test-Path $apCfg) {{ Get-Content $apCfg -Raw -Encoding UTF8 }} else {{ '' }}\n\
+    if ($null -eq $raw) {{ $raw = '' }}\n\
     $pairs = @{{ 'dd_configuration_option' = '{dd_opt}'; 'headless_mode' = '{headless}' }}\n\
     foreach ($k in $pairs.Keys) {{\n\
         $v = $pairs[$k]\n\
         if ($raw -match \"(?m)^$k\\s*=\") {{ $raw = [regex]::Replace($raw, \"(?m)^$k\\s*=.*$\", \"$k = $v\") }} else {{ $raw = $raw.TrimEnd() + \"`n$k = $v`n\" }}\n\
     }}\n\
     [System.IO.File]::WriteAllText($apCfg, $raw.Replace(\"`r`n\", \"`n\"), (New-Object System.Text.UTF8Encoding $false))\n\
-}}\n"
+}}\n\
+Get-Service | Where-Object {{ $_.Name -match 'apollo|sunshine' }} | ForEach-Object {{ Restart-Service $_.Name -Force -EA 0 }}\n"
     );
     std::fs::write(&ps1, body.as_bytes()).map_err(|e| e.to_string())?;
     run_elevated_powershell_and_wait(&ps1, &marker, "DISP_OK")
@@ -890,15 +1119,15 @@ pub fn apply_auto_start_elevated(enabled: bool, exe_path: &Path) -> Result<(), S
     std::fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
     let ps1 = stage_dir.join("set_autostart.ps1");
     let marker = stage_dir.join("set_autostart.done");
+    let exe_esc = ps_escape_path(exe_path);
+    let exe_dir_esc = ps_escape_path(exe_path.parent().unwrap_or(Path::new(".")));
     let body = if enabled {
         format!(
-            "$act = New-ScheduledTaskAction -Execute '{}' -Argument '--tray' -WorkingDirectory '{}'\n\
+            "$act = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '--tray' -WorkingDirectory '{exe_dir_esc}'\n\
 $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\n\
 $pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\n\
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\n\
-Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n",
-            exe_path.display(),
-            exe_path.parent().unwrap_or(Path::new(".")).display()
+Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n"
         )
     } else {
         "Unregister-ScheduledTask -TaskName 'StreamLinkAutoStart' -Confirm:$false -EA 0\n".to_string()
@@ -912,8 +1141,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_clash_patcher_idempotent() {
+    fn test_clash_patcher_idempotent_and_upgrade_safe() {
         let dir = std::env::temp_dir().join(format!("sl_clash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let changed1 = patch_clash_verge_in_dir(&dir).unwrap();
         assert_eq!(changed1, vec!["Merge.yaml", "Script.js"]);
@@ -921,26 +1151,56 @@ mod tests {
         let s = std::fs::read_to_string(dir.join("Script.js")).unwrap();
         assert!(m.contains("198.18.0.0/16"));
         assert!(s.contains("10.126.127.0/24"));
-        assert!(s.contains("easytier.top"));
+        for domain in DEFAULT_ET_DIRECT_DOMAINS {
+            assert!(
+                s.contains(&format!("DOMAIN-SUFFIX,{domain},DIRECT")),
+                "missing Clash DIRECT rule for {domain}"
+            );
+        }
         let changed2 = patch_clash_verge_in_dir(&dir).unwrap();
         assert!(changed2.is_empty(), "must be idempotent");
+
+        // Verify upgrading an already-wrapped Script.js does not collide with _prevStreamLinkMain
+        let legacy = "function _prevStreamLinkMain(c){return c;}\nfunction main(c){return _prevStreamLinkMain(c);}\n";
+        std::fs::write(dir.join("Script.js"), legacy).unwrap();
+        let changed3 = patch_clash_verge_in_dir(&dir).unwrap();
+        assert_eq!(changed3, vec!["Script.js"]);
+        let upgraded = std::fs::read_to_string(dir.join("Script.js")).unwrap();
+        assert!(upgraded.contains("function _prevStreamLinkMain2("));
+        assert!(upgraded.contains("DOMAIN-SUFFIX,weiai.org.cn,DIRECT"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_generated_powershell_scripts_pure_ascii_and_valid() {
+    fn test_generated_powershell_scripts_pure_ascii_escaped_and_valid() {
+        assert_eq!(
+            ps_escape_single_quoted(r"C:\Users\O'Brien\AppData"),
+            r"C:\Users\O''Brien\AppData"
+        );
+
         let cfg = AppConfig::default();
-        let dl = PathBuf::from(r"C:\Temp\dl");
-        let st = PathBuf::from(r"C:\Temp\st");
-        let exe = PathBuf::from(r"C:\Program Files\StreamLink\StreamLink.exe");
+        let dl = PathBuf::from(r"C:\Users\O'Brien Jr\Temp\dl");
+        let st = PathBuf::from(r"C:\Users\O'Brien Jr\Temp\st");
+        let exe = PathBuf::from(r"C:\Program Files\O'Brien StreamLink\StreamLink.exe");
 
         let host_ps = build_host_provision_script(&dl, &st, &cfg, &exe);
         assert!(host_ps.is_ascii(), "Host PS1 must stay pure ASCII for PS 5.1");
         assert!(host_ps.contains("VBAudioCableWDM_Latency"));
+        assert!(host_ps.contains("O''Brien Jr"));
+        assert!(host_ps.contains("Restart-Service"));
+        assert!(host_ps.contains(r#"'/i','""#));
 
         let cli_ps = build_client_provision_script(&dl, &st, &cfg, &exe);
         assert!(cli_ps.is_ascii(), "Client PS1 must stay pure ASCII for PS 5.1");
         assert!(cli_ps.contains("privacy state=disabled"));
+        assert!(cli_ps.contains("O''Brien Jr"));
+        assert!(cli_ps.contains(r#"'/i','""#));
+
+        let reapply_ps = build_host_reapply_script(&st, &cfg);
+        assert!(reapply_ps.is_ascii(), "Reapply PS1 must stay pure ASCII for PS 5.1");
+        assert!(reapply_ps.contains("O''Brien Jr"));
+        assert!(reapply_ps.contains("STREAMLINK_HOST_REAPPLY_OK"));
+        assert!(!reapply_ps.contains("Apollo-0.4.6.exe"), "reapply must not touch installers");
 
         let strip_cs = |s: &str| -> String {
             if let (Some(a), Some(b)) = (s.find("$cs = @'"), s.find("'@")) {
@@ -951,15 +1211,23 @@ mod tests {
         };
         assert!(!strip_cs(&host_ps).contains("&&"), "PS 5.1 forbids &&");
         assert!(!strip_cs(&cli_ps).contains("&&"), "PS 5.1 forbids &&");
+        assert!(!reapply_ps.contains("&&"), "PS 5.1 forbids &&");
+        assert!(!strip_cs(&host_ps).contains("||"), "PS 5.1 forbids ||");
+        assert!(!strip_cs(&cli_ps).contains("||"), "PS 5.1 forbids ||");
+        assert!(!reapply_ps.contains("||"), "PS 5.1 forbids ||");
 
         let dir = std::env::temp_dir().join(format!("sl_ps_ast_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, txt) in [("host.ps1", &host_ps), ("client.ps1", &cli_ps)] {
+        for (name, txt) in [
+            ("host.ps1", &host_ps),
+            ("client.ps1", &cli_ps),
+            ("reapply.ps1", &reapply_ps),
+        ] {
             let p = dir.join(name);
             std::fs::write(&p, txt.as_bytes()).unwrap();
             let check = format!(
                 "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$null, [ref]$e); if($e.Count -gt 0){{ $e | ForEach-Object {{ Write-Error $_ }}; exit 1 }}",
-                p.display()
+                ps_escape_path(&p)
             );
             let out = Command::new("powershell")
                 .args(["-NoProfile", "-Command", &check])
@@ -972,6 +1240,34 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_run_elevated_powershell_admin_direct_and_error_propagation() {
+        if !crate::win32_media::is_admin() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sl_admin_ps_o'brien_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ok_ps1 = dir.join("ok.ps1");
+        let ok_marker = dir.join("ok.done");
+        std::fs::write(&ok_ps1, b"Write-Host 'ADMIN_DIRECT_OK'\n").unwrap();
+        run_elevated_powershell_and_wait(&ok_ps1, &ok_marker, "OK_TOKEN")
+            .expect("admin direct powershell execution should succeed");
+
+        let fail_ps1 = dir.join("fail.ps1");
+        let fail_marker = dir.join("fail.done");
+        std::fs::write(&fail_ps1, b"throw 'intentional_ps_failure'\n").unwrap();
+        let err = run_elevated_powershell_and_wait(&fail_ps1, &fail_marker, "FAIL_TOKEN")
+            .expect_err("failing powershell script must return Err");
+        assert!(
+            err.contains("intentional_ps_failure"),
+            "error should propagate script exception, got: {err}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

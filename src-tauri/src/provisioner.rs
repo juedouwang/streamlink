@@ -210,6 +210,7 @@ pub fn patch_clash_verge_in_dir(profiles_dir: &Path) -> Result<Vec<String>, Stri
     required_rules.extend([
         "PROCESS-NAME,wireguard.exe,DIRECT".to_string(),
         "PROCESS-NAME,easytier-core.exe,DIRECT".to_string(),
+        "PROCESS-NAME,easytier-gui.exe,DIRECT".to_string(),
         "PROCESS-NAME,sunshine.exe,DIRECT".to_string(),
         "PROCESS-NAME,apollo.exe,DIRECT".to_string(),
         "PROCESS-NAME,Moonlight.exe,DIRECT".to_string(),
@@ -518,7 +519,15 @@ if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXI
 \n\
 # 5. Virtual Mic (Optional)\n\
 {mic_block}\n\
-# 6. AutoStart Task\n\
+# 6. Retire Legacy Python StreamSync Tasks\n\
+foreach ($oldTask in @('StreamSyncHost','StreamSyncClient')) {{\n\
+    Stop-ScheduledTask -TaskName $oldTask -EA 0\n\
+    Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false -EA 0\n\
+}}\n\
+Get-CimInstance Win32_Process -EA 0 | Where-Object {{ ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') -and $_.CommandLine -like '*stream_sync.py*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA 0 }}\n\
+$global:LASTEXITCODE = 0\n\
+\n\
+# 7. AutoStart Task\n\
 {auto_task}\n\
 $global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_HOST_PROVISION_OK'\n",
@@ -645,7 +654,15 @@ Start-Sleep -Seconds 1\n\
 & $etCli service start\n\
 if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXITCODE)\" }}\n\
 \n\
-# 5. AutoStart Task\n\
+# 5. Retire Legacy Python StreamSync Tasks\n\
+foreach ($oldTask in @('StreamSyncHost','StreamSyncClient')) {{\n\
+    Stop-ScheduledTask -TaskName $oldTask -EA 0\n\
+    Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false -EA 0\n\
+}}\n\
+Get-CimInstance Win32_Process -EA 0 | Where-Object {{ ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') -and $_.CommandLine -like '*stream_sync.py*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA 0 }}\n\
+$global:LASTEXITCODE = 0\n\
+\n\
+# 6. AutoStart Task\n\
 {auto_task}\n\
 $global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_CLIENT_PROVISION_OK'\n",
@@ -721,6 +738,13 @@ if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service reinstall failed (exit $LAS
 Start-Sleep -Seconds 1\n\
 & $etCli service start\n\
 if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXITCODE)\" }}\n\
+\n\
+# 3. Retire Legacy Python StreamSync Tasks so StreamLink owns ports 51821/51822\n\
+foreach ($oldTask in @('StreamSyncHost','StreamSyncClient')) {{\n\
+    Stop-ScheduledTask -TaskName $oldTask -EA 0\n\
+    Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false -EA 0\n\
+}}\n\
+Get-CimInstance Win32_Process -EA 0 | Where-Object {{ ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') -and $_.CommandLine -like '*stream_sync.py*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA 0 }}\n\
 $global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_HOST_REAPPLY_OK'\n"
     )

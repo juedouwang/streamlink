@@ -995,6 +995,7 @@ impl SyncController {
         let stop_hb = Arc::clone(&stop);
         std::thread::spawn(move || me_hb.run_client_heartbeat(gen, stop_hb));
 
+        let mut last_disconnect: Option<Instant> = None;
         while !self.is_gen_stopped(gen, &stop) {
             let cfg_now = self.cfg.lock().unwrap().clone();
             let mut connected = false;
@@ -1043,15 +1044,25 @@ impl SyncController {
                 if let Some(ma) = reply.get("mic_active").and_then(|v| v.as_bool()) {
                     self.apply_mic_gate(ma);
                 }
+                last_disconnect = None;
                 self.push_log(&format!("已连接到主机控制通道 {host}:{}", cfg_now.sync_port));
                 connected = true;
                 self.handle_incoming_loop(gen, conn_id, Arc::clone(&stop), sock, host.clone());
                 if self.conn_seq.load(Ordering::SeqCst) == conn_id {
                     *self.active_host.write().unwrap() = String::new();
                 }
+                last_disconnect = Some(Instant::now());
                 break;
             }
             if !connected {
+                if cfg_now.mic_enabled
+                    && cfg_now.mic_gate_mode != "always"
+                    && last_disconnect
+                        .map(|t| t.elapsed() >= Duration::from_secs(15))
+                        .unwrap_or(false)
+                {
+                    self.apply_mic_gate(false);
+                }
                 for _ in 0..10 {
                     if self.is_gen_stopped(gen, &stop) {
                         return;
@@ -1072,6 +1083,8 @@ impl SyncController {
     fn run_client_heartbeat(&self, gen: u64, stop: Arc<AtomicBool>) {
         let mut last_v6: Option<String> = get_outbound_global_ipv6("2400:3200::1");
         let mut last_v4: Option<String> = get_outbound_local_ipv4("223.5.5.5");
+        let mut v6_missing_since: Option<Instant> = if last_v6.is_none() { Some(Instant::now()) } else { None };
+        let mut v6_miss_count: u32 = 0;
         let mut last_hb = Instant::now() - Duration::from_secs(5);
         let mut v6_blocked_ip = String::new();
         let mut drain_attempts: HashMap<String, u32> = HashMap::new();
@@ -1098,6 +1111,10 @@ impl SyncController {
                 drain_attempts.clear();
             }
 
+            if cur_v6.is_none() && v6_missing_since.is_none() {
+                v6_missing_since = Some(Instant::now());
+            }
+
             let changed = cur_v6 != last_v6 || cur_v4 != last_v4;
             if changed {
                 self.push_log(&format!("本地网络变化: v6 {:?} -> {:?}", last_v6, cur_v6));
@@ -1108,9 +1125,18 @@ impl SyncController {
                 }
             }
 
-            if changed || manual || last_hb.elapsed() >= Duration::from_secs(3) {
+            let v6_missing_ready = cur_v6.is_none()
+                && !cfg.host_ipv4_fallback.is_empty()
+                && v6_missing_since
+                    .map(|t| t.elapsed() >= Duration::from_secs(3))
+                    .unwrap_or(false)
+                && *self.last_peer_ep.lock().unwrap() != cfg.host_ipv4_fallback;
+
+            if changed || manual || v6_missing_ready || last_hb.elapsed() >= Duration::from_secs(3) {
                 last_hb = Instant::now();
                 if let Some(ref v6) = cur_v6 {
+                    v6_missing_since = None;
+                    v6_miss_count = 0;
                     if !v6_blocked_ip.is_empty() && v6_blocked_ip != *v6 {
                         v6_blocked_ip.clear();
                     }
@@ -1164,7 +1190,12 @@ impl SyncController {
                     }
                     let _ = self.send_safe(&serde_json::json!({"type":"v6_sync","ipv6":v6,"force":changed}), &[]);
                 } else {
-                    if !cfg.host_ipv4_fallback.is_empty() && *self.last_peer_ep.lock().unwrap() != cfg.host_ipv4_fallback {
+                    v6_miss_count = v6_miss_count.saturating_add(1);
+                    let debounced = v6_missing_since
+                        .map(|t| t.elapsed() >= Duration::from_secs(3))
+                        .unwrap_or(false)
+                        || (changed && v6_miss_count >= 2);
+                    if debounced && !cfg.host_ipv4_fallback.is_empty() && *self.last_peer_ep.lock().unwrap() != cfg.host_ipv4_fallback {
                         if hot_update_wireguard_endpoint(&cfg.wg_exe, &cfg.wg_interface, &cfg.peer_wg_pubkey, &cfg.host_ipv4_fallback, cfg.wg_port, &cfg.wg_conf_path) {
                             *self.last_peer_ep.lock().unwrap() = cfg.host_ipv4_fallback.clone();
                         }

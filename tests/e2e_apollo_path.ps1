@@ -32,7 +32,7 @@ function Invoke-StreamLinkHelper {
         $bytes = $reader.ReadBytes($length)
         if ($bytes.Length -ne $length) { throw 'Incomplete Helper frame' }
         $response = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
-        if (!$response.ok -or $response.version -ne '1.1.6') { throw "Helper 1.1.6 failed: $Action" }
+        if (!$response.ok -or $response.version -ne '1.1.7') { throw "Helper 1.1.7 failed: $Action" }
         return $response.data
     } finally {
         $socket.Dispose()
@@ -78,7 +78,7 @@ try {
     if (!(Get-NetUDPEndpoint -LocalPort $VideoPort -OwningProcess $owner.Id -ErrorAction SilentlyContinue) -and $recovery) {
         throw 'Video socket is not owned by Apollo'
     }
-    $result.helperVersion = '1.1.6'
+    $result.helperVersion = '1.1.7'
     if ($recovery) {
         if ($first.session -ne 'active' -or $first.stream_path -ne 'et126') { throw 'Start on 126' }
     } elseif ($first.session -ne 'idle') { throw 'Start idle' }

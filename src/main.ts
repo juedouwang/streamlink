@@ -696,7 +696,7 @@ function renderConsole(): string {
     : p.local_ipv4 || "-";
 
   const helper = p.helper_needs_upgrade ? "需要升级" : p.helper_compatible
-    ? `v${p.helper_version || "1.1.6"} · 兼容` : "未就绪";
+    ? `v${p.helper_version || "1.1.7"} · 兼容` : "未就绪";
   const gate = rt.apollo_gate_126 ? {
     allowed: "允许", blocked_new_126: "限制新连接", direct_blocked_126: "纯直连限制", degraded: "降级"
   }[rt.apollo_gate_126] : "待确认";
@@ -704,7 +704,7 @@ function renderConsole(): string {
   const disabled = isBusy("route") ? "disabled" : "";
   const repair = `<button class="btn btn-sm btn-ghost" id="btn-repair" ${disabled}>修复后台服务</button>`;
   const warning = [p.helper_needs_upgrade && "后台助手需要升级",
-    rt.apollo_stream_path === "et126" && "当前画面走备用线 126", rt.path_error].filter(Boolean).join(" · ");
+    rt.apollo_stream_path === "et126" && "当前画面走备用线 126", !p.helper_needs_upgrade && rt.path_error].filter(Boolean).join(" · ");
   const rtt = (ms?: number | null) => ms == null ? "暂无结果" : `${ms} ms`;
   const diag = (name: string, value: string) =>
     `<div class="diag-item"><div class="diag-label">${name}</div><div class="diag-val">${esc(value)}</div></div>`;

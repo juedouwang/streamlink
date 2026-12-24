@@ -989,6 +989,21 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|a| a == "--test-wfp-e2e") {
+        let res = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| apollo_gate::run_wfp_e2e_self_test(&exe));
+        match res {
+            Ok(()) => {
+                println!("WFP E2E SELF-TEST OK!");
+                return;
+            }
+            Err(e) => {
+                eprintln!("WFP E2E SELF-TEST FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(et_res) = find_cli_arg_value(&args, "--install-helper-e2e") {
         let res = et_res.and_then(|dir| run_cli_install_helper_e2e(&dir));
         if let Err(e) = res {

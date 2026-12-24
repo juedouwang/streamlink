@@ -315,7 +315,7 @@ function Test-HelperAdmission {
     try {
         $null = Invoke-StreamLinkHelper set_apollo126_gate $request
     } catch {
-        if ($_.Exception.Message -ne 'Helper 1.1.6 failed: set_apollo126_gate') { throw }
+        if ($_.Exception.Message -ne 'Helper 1.1.7 failed: set_apollo126_gate') { throw }
         $rejected = $true
     }
     if (!$rejected) { throw 'Duplicate gate epoch accepted' }
@@ -334,7 +334,7 @@ function Test-HelperAdmission {
         try {
             $null = Invoke-StreamLinkHelper set_apollo126_gate $request
         } catch {
-            if ($_.Exception.Message -ne 'Helper 1.1.6 failed: set_apollo126_gate') { throw }
+            if ($_.Exception.Message -ne 'Helper 1.1.7 failed: set_apollo126_gate') { throw }
         }
         $gate = Invoke-StreamLinkHelper get_apollo126_gate
         if ($gate.epoch -ne 2 -or $gate.desired -ne 'prefer127' -or
@@ -349,11 +349,16 @@ function Test-HelperAdmission {
             throw 'Failed to restore fallback after degraded gate check'
         }
     }
+    $wfpE2e = Invoke-NativeProcess -FilePath $resolvedExe -Arguments @('--test-wfp-e2e') -TimeoutSeconds 30
+    if ($wfpE2e.Stdout) { Write-Host $wfpE2e.Stdout.TrimEnd() }
+    if ($wfpE2e.ExitCode -ne 0) {
+        throw ("WFP E2E self-test failed (exit=" + $wfpE2e.ExitCode + "): " + $wfpE2e.Stderr)
+    }
     $flow = Invoke-StreamLinkHelper get_apollo_flow_stats
     if ($flow.session -notin @('idle','unknown') -or $flow.stream_path -notin @('none','unknown')) {
         throw 'Unexpected video on clean runner'
     }
-    Write-Host '[PASS] Helper 1.1.6 admission, monitoring and ICMP rules'
+    Write-Host '[PASS] Helper 1.1.7 admission, monitoring and ICMP rules'
 }
 
 # Resolve inputs & prepare clean ASCII temp workspace

@@ -1,9 +1,13 @@
 [package]
 name = "streamlink"
-version = "1.1.0"
+version = "1.1.1"
 description = "Foolproof 2.5K/4K 120Hz IPv6-first remote desktop & virtual mic controller"
 authors = ["juedouwang"]
 edition = "2021"
+
+[features]
+# Required for standalone release binaries so Tauri embeds ../dist instead of opening devUrl (localhost:1420).
+custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

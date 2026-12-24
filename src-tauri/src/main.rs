@@ -426,8 +426,16 @@ fn run_cli_self_test() -> Result<(), String> {
     let v6 = network_probe::get_outbound_global_ipv6("2400:3200::1").unwrap_or_default();
     let v4 = network_probe::get_outbound_local_ipv4("223.5.5.5").unwrap_or_default();
 
+    if !cfg!(debug_assertions) && cfg!(dev) {
+        return Err(
+            "Release binary was compiled in dev mode (missing `--features custom-protocol`): frontend dist is not embedded!"
+                .to_string(),
+        );
+    }
+
     println!(
-        "STREAMLINK SELF-TEST OK! OutboundIPv6={} | LocalIPv4={} | Admin={} | WaveOut={} | WaveIn={} | ClipSeq={}",
+        "STREAMLINK SELF-TEST OK! FrontendEmbedded={} | OutboundIPv6={} | LocalIPv4={} | Admin={} | WaveOut={} | WaveIn={} | ClipSeq={}",
+        !cfg!(dev),
         if v6.is_empty() { "none" } else { &v6 },
         if v4.is_empty() { "none" } else { &v4 },
         win32_media::is_admin(),

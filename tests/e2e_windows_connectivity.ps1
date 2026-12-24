@@ -321,6 +321,9 @@ try {
     if ($resA.Stdout -notmatch 'STREAMLINK SELF-TEST OK!') {
         throw "Step A failed: stdout missing 'STREAMLINK SELF-TEST OK!'"
     }
+    if ($resA.Stdout -notmatch 'FrontendEmbedded=true') {
+        throw "Step A failed: release binary missing embedded frontend assets (FrontendEmbedded=true not found)"
+    }
     Write-Host "[PASS] Step A completed."
 
     # =========================================================================

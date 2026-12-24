@@ -47,7 +47,7 @@ node tests/e2e_signaling_server.mjs --self-test
 
 cd src-tauri
 cargo test
-cargo build --release
+cargo build --release --features custom-protocol
 cd ..
 
 # 管理员权限下运行完整 Windows E2E 连通性套件

@@ -60,7 +60,7 @@ jobs:
 
       - name: Build standalone Release binary
         working-directory: src-tauri
-        run: cargo build --release
+        run: cargo build --release --features custom-protocol
 
       - name: Package standalone StreamLink.exe
         run: Copy-Item "src-tauri\target\release\streamlink.exe" "StreamLink.exe" -Force

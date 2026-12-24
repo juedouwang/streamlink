@@ -457,6 +457,36 @@ fn reload_wireguard_tunnel_native(
     Ok(format!("wg:{}ms", t0.elapsed().as_millis()))
 }
 
+fn process_is_running(image_name: &str) -> bool {
+    let filter = format!("IMAGENAME eq {image_name}");
+    Command::new("tasklist")
+        .args(["/NH", "/FI", &filter])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_ascii_lowercase()
+                .contains(&image_name.to_ascii_lowercase())
+        })
+        .unwrap_or(false)
+}
+
+fn ensure_easytier_core_stopped() {
+    if !wait_until(Duration::from_millis(1200), Duration::from_millis(80), || {
+        !process_is_running("easytier-core.exe")
+    }) {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "easytier-core.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = wait_until(Duration::from_secs(2), Duration::from_millis(80), || {
+            !process_is_running("easytier-core.exe")
+        });
+    }
+    // Give Wintun adapter & port 11010 brief teardown settle time
+    std::thread::sleep(Duration::from_millis(250));
+}
+
 fn reload_easytier_service_native(et_dir_str: &str, et_conf_body: &str) -> Result<String, String> {
     let t0 = Instant::now();
     let et_dir = Path::new(et_dir_str);
@@ -477,6 +507,7 @@ fn reload_easytier_service_native(et_dir_str: &str, et_conf_body: &str) -> Resul
             service_is_stopped("easytier")
         });
         if stopped {
+            ensure_easytier_core_stopped();
             let start_out = Command::new("sc")
                 .args(["start", "easytier"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -487,7 +518,11 @@ fn reload_easytier_service_native(et_dir_str: &str, et_conf_body: &str) -> Resul
                         service_is_running("easytier")
                     })
                 {
-                    return Ok(format!("et_fast:{}ms", t0.elapsed().as_millis()));
+                    // Verify service remains stable after Wintun initialization
+                    std::thread::sleep(Duration::from_millis(500));
+                    if service_is_running("easytier") && process_is_running("easytier-core.exe") {
+                        return Ok(format!("et_fast:{}ms", t0.elapsed().as_millis()));
+                    }
                 }
             }
         }
@@ -512,7 +547,7 @@ fn reload_easytier_service_native(et_dir_str: &str, et_conf_body: &str) -> Resul
     let _ = wait_until(Duration::from_secs(5), Duration::from_millis(100), || {
         !service_exists("easytier")
     });
-    std::thread::sleep(Duration::from_millis(150));
+    ensure_easytier_core_stopped();
 
     let install_out = Command::new(&et_cli)
         .args([
@@ -552,6 +587,10 @@ fn reload_easytier_service_native(et_dir_str: &str, et_conf_body: &str) -> Resul
     let _ = wait_until(Duration::from_secs(5), Duration::from_millis(100), || {
         service_is_running("easytier")
     });
+    std::thread::sleep(Duration::from_millis(500));
+    if !service_is_running("easytier") {
+        return Err("EasyTier 服务启动后异常退出".to_string());
+    }
     Ok(format!("et_reinstall:{}ms", t0.elapsed().as_millis()))
 }
 

@@ -1205,7 +1205,13 @@ unsafe extern "system" fn scm_service_main(_argc: u32, _argv: *mut *mut u16) {
         },
     );
     stop_flag.store(true, Ordering::SeqCst);
-    let exit_code = if res.is_ok() { NO_ERROR } else { 1 };
+    let exit_code = match res {
+        Ok(()) => NO_ERROR,
+        Err(ref e) => {
+            let _ = std::fs::write(r"C:\ProgramData\StreamLink\helper_boot.log", e.as_bytes());
+            1
+        }
+    };
     report_scm_status(SERVICE_STOPPED, 0, exit_code, 0);
 }
 
@@ -1295,9 +1301,9 @@ pub fn build_install_helper_ps_block(
 ) -> String {
     let src_esc = ps_escape_path(src_exe);
     let paths_stage_esc = ps_escape_path(staged_paths_json);
-    let ipc_owner_grant = match owner_sid {
-        Some(sid) if validate_user_sid(sid) => format!("'*{sid}:(OI)(CI)R'"),
-        _ => "'*S-1-5-32-545:(OI)(CI)R'".to_string(),
+    let ipc_owner_sid = match owner_sid {
+        Some(sid) if validate_user_sid(sid) => sid,
+        _ => "S-1-5-32-545",
     };
     format!(
         "# StreamLink Local Helper Service (zero-UAC background helper)\n\
@@ -1306,6 +1312,22 @@ $helperIpc = 'C:\\ProgramData\\StreamLink\\ipc'\n\
 $helperExe = 'C:\\ProgramData\\StreamLink\\StreamLinkHelper.exe'\n\
 $helperPaths = 'C:\\ProgramData\\StreamLink\\helper_paths.json'\n\
 $helperRuntime = 'C:\\ProgramData\\StreamLink\\ipc\\runtime.json'\n\
+$helperBootLog = 'C:\\ProgramData\\StreamLink\\helper_boot.log'\n\
+function Set-SlDirAcl([string]$Path, [hashtable]$Rules) {{\n\
+    $acl = Get-Acl -LiteralPath $Path\n\
+    $acl.SetAccessRuleProtection($true, $false)\n\
+    foreach ($r in @($acl.Access)) {{ $acl.PurgeAccessRules($r.IdentityReference) }}\n\
+    $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'\n\
+    $prop = [System.Security.AccessControl.PropagationFlags]::None\n\
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow\n\
+    foreach ($sidStr in $Rules.Keys) {{\n\
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($sidStr)\n\
+        $rights = [System.Security.AccessControl.FileSystemRights]$Rules[$sidStr]\n\
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $inh, $prop, $allow)\n\
+        $acl.AddAccessRule($rule)\n\
+    }}\n\
+    Set-Acl -LiteralPath $Path -AclObject $acl\n\
+}}\n\
 if (Get-Service 'StreamLinkHelper' -EA 0) {{\n\
     Stop-Service -Name 'StreamLinkHelper' -Force -EA 0\n\
     for ($w = 0; $w -lt 25; $w++) {{ $s = Get-Service 'StreamLinkHelper' -EA 0; if (-not $s -or $s.Status -eq 'Stopped') {{ break }}; Start-Sleep -Milliseconds 150 }}\n\
@@ -1314,15 +1336,25 @@ Get-Process -Name 'StreamLinkHelper' -EA 0 | Stop-Process -Force -EA 0\n\
 Start-Sleep -Milliseconds 200\n\
 New-Item -ItemType Directory -Force -Path $helperDir | Out-Null\n\
 New-Item -ItemType Directory -Force -Path $helperIpc | Out-Null\n\
-& icacls.exe $helperDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' /grant:r '*S-1-5-32-544:(OI)(CI)F' /grant:r '*S-1-5-32-545:(OI)(CI)RX' 2>&1 | Out-Null\n\
+Set-SlDirAcl $helperDir @{{ 'S-1-5-18' = 'FullControl'; 'S-1-5-32-544' = 'FullControl'; 'S-1-5-32-545' = 'ReadAndExecute' }}\n\
+$ipcRules = @{{ 'S-1-5-18' = 'FullControl'; 'S-1-5-32-544' = 'FullControl' }}\n\
+if (-not $ipcRules.ContainsKey('{ipc_owner_sid}')) {{ $ipcRules['{ipc_owner_sid}'] = 'ReadAndExecute' }}\n\
+Set-SlDirAcl $helperIpc $ipcRules\n\
 $srcExe = '{src_esc}'\n\
 if ((Test-Path $srcExe) -and ($srcExe.ToLowerInvariant() -ne $helperExe.ToLowerInvariant())) {{\n\
     Copy-Item -LiteralPath $srcExe -Destination $helperExe -Force -ErrorAction Stop\n\
 }}\n\
 Copy-Item -LiteralPath '{paths_stage_esc}' -Destination $helperPaths -Force -ErrorAction Stop\n\
+foreach ($f in @($helperExe, $helperPaths)) {{\n\
+    if (Test-Path -LiteralPath $f) {{\n\
+        $facl = Get-Acl -LiteralPath $f\n\
+        $facl.SetAccessRuleProtection($false, $false)\n\
+        foreach ($r in @($facl.Access | Where-Object {{ -not $_.IsInherited }})) {{ [void]$facl.RemoveAccessRule($r) }}\n\
+        Set-Acl -LiteralPath $f -AclObject $facl\n\
+    }}\n\
+}}\n\
 Remove-Item -LiteralPath $helperRuntime -Force -EA 0\n\
-& icacls.exe $helperDir /T /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' /grant:r '*S-1-5-32-544:(OI)(CI)F' /grant:r '*S-1-5-32-545:(OI)(CI)RX' 2>&1 | Out-Null\n\
-& icacls.exe $helperIpc /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' /grant:r '*S-1-5-32-544:(OI)(CI)F' /grant:r {ipc_owner_grant} 2>&1 | Out-Null\n\
+Remove-Item -LiteralPath $helperBootLog -Force -EA 0\n\
 $global:LASTEXITCODE = 0\n\
 if (Get-Service 'StreamLinkHelper' -EA 0) {{\n\
     & sc.exe delete StreamLinkHelper 2>&1 | Out-Null\n\
@@ -1333,7 +1365,15 @@ $svcBin = '\"C:\\ProgramData\\StreamLink\\StreamLinkHelper.exe\" --helper-servic
 New-Service -Name 'StreamLinkHelper' -BinaryPathName $svcBin -DisplayName 'StreamLink Local Helper' -StartupType Automatic -Description 'StreamLink zero-UAC local tunnel and display helper' -ErrorAction Stop | Out-Null\n\
 & sc.exe failure StreamLinkHelper reset= 86400 actions= restart/5000/restart/5000/restart/10000 2>&1 | Out-Null\n\
 $global:LASTEXITCODE = 0\n\
-Start-Service -Name 'StreamLinkHelper' -ErrorAction Stop\n\
+try {{\n\
+    Start-Service -Name 'StreamLinkHelper' -ErrorAction Stop\n\
+}} catch {{\n\
+    $inner = if ($_.Exception.InnerException) {{ $_.Exception.InnerException.Message }} else {{ '' }}\n\
+    $bootLog = if (Test-Path -LiteralPath $helperBootLog) {{ Get-Content -LiteralPath $helperBootLog -Raw -EA 0 }} else {{ '' }}\n\
+    $qc = (& sc.exe qc StreamLinkHelper 2>&1) -join ' | '\n\
+    $ev = (Get-WinEvent -FilterHashtable @{{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = (Get-Date).AddMinutes(-2) }} -MaxEvents 4 -EA 0 | ForEach-Object {{ $_.Message }}) -join ' | '\n\
+    throw \"Start-Service failed: $($_.Exception.Message) | Inner=[$inner] | BootLog=[$bootLog] | QC=[$qc] | SCM=[$ev]\"\n\
+}}\n\
 for ($w = 0; $w -lt 40; $w++) {{ if (Test-Path $helperRuntime) {{ break }}; Start-Sleep -Milliseconds 150 }}\n\
 $global:LASTEXITCODE = 0\n"
     )
@@ -1522,9 +1562,9 @@ mod tests {
         );
         assert!(block.is_ascii());
         assert!(block.contains("O''Brien"));
-        assert!(block.contains("*S-1-5-18:(OI)(CI)F"));
-        assert!(block.contains("*S-1-5-32-544:(OI)(CI)F"));
-        assert!(block.contains("*S-1-5-21-100-200-300-1001:(OI)(CI)R"));
+        assert!(block.contains("'S-1-5-18' = 'FullControl'"));
+        assert!(block.contains("'S-1-5-32-544' = 'FullControl'"));
+        assert!(block.contains("S-1-5-21-100-200-300-1001"));
         assert!(block.contains("New-Service -Name 'StreamLinkHelper'"));
     }
 }

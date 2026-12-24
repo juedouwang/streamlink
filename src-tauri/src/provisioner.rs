@@ -275,7 +275,7 @@ pub fn ps_escape_single_quoted(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-fn ps_escape_path(p: &Path) -> String {
+pub fn ps_escape_path(p: &Path) -> String {
     ps_escape_single_quoted(&p.display().to_string())
 }
 
@@ -349,8 +349,13 @@ pub fn build_host_provision_script(
         cfg.et_dir.trim()
     };
     let et_dir_esc = ps_escape_single_quoted(et_dir);
-    let exe_esc = ps_escape_path(streamlink_exe);
-    let exe_dir_esc = ps_escape_path(streamlink_exe.parent().unwrap_or(Path::new(".")));
+    let helper_paths_stage = staging_dir.join("helper_paths.json");
+    let owner_sid = crate::helper_service::get_current_user_sid();
+    let helper_block = crate::helper_service::build_install_helper_ps_block(
+        streamlink_exe,
+        &helper_paths_stage,
+        owner_sid.as_deref(),
+    );
 
     let dd_opt = if cfg.host_display_mode == "keep_physical" {
         "ensure_primary"
@@ -417,18 +422,6 @@ if ($apolloBin) { New-NetFirewallRule -DisplayName 'Apollo-Block-126' -Direction
         "Remove-NetFirewallRule -DisplayName 'Apollo-Block-126' -EA 0\n\
 Get-NetFirewallRule -Direction Inbound -EA 0 | Where-Object { $_.DisplayName -match 'Apollo|Sunshine' } | ForEach-Object { Set-NetFirewallRule -Name $_.Name -RemoteAddress @('10.126.127.0/24','10.126.126.0/24') -Action Allow -Enabled True -EA 0 }\n\
 if ($apolloBin) { Remove-NetFirewallRule -DisplayName 'Apollo-StreamLink-VLAN' -EA 0; New-NetFirewallRule -DisplayName 'Apollo-StreamLink-VLAN' -Direction Inbound -Action Allow -Program $apolloBin -RemoteAddress @('10.126.127.0/24','10.126.126.0/24') -Profile Any | Out-Null }\n".to_string()
-    };
-
-    let auto_task = if cfg.auto_start {
-        format!(
-            "$act = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '--tray' -WorkingDirectory '{exe_dir_esc}'\n\
-$trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\n\
-$pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\n\
-$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\n\
-Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n"
-        )
-    } else {
-        "Unregister-ScheduledTask -TaskName 'StreamLinkAutoStart' -Confirm:$false -EA 0\n".to_string()
     };
 
     format!(
@@ -520,15 +513,15 @@ if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXI
 # 5. Virtual Mic (Optional)\n\
 {mic_block}\n\
 # 6. Retire Legacy Python StreamSync Tasks\n\
-foreach ($oldTask in @('StreamSyncHost','StreamSyncClient')) {{\n\
+foreach ($oldTask in @('StreamSyncHost','StreamSyncClient','StreamLinkAutoStart')) {{\n\
     Stop-ScheduledTask -TaskName $oldTask -EA 0\n\
     Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false -EA 0\n\
 }}\n\
 Get-CimInstance Win32_Process -EA 0 | Where-Object {{ ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') -and $_.CommandLine -like '*stream_sync.py*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA 0 }}\n\
 $global:LASTEXITCODE = 0\n\
 \n\
-# 7. AutoStart Task\n\
-{auto_task}\n\
+# 7. Install Zero-UAC Local Helper Service\n\
+{helper_block}\n\
 $global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_HOST_PROVISION_OK'\n",
         sync_port = cfg.sync_port,
@@ -572,20 +565,13 @@ pub fn build_client_provision_script(
         cfg.et_dir.trim()
     };
     let et_dir_esc = ps_escape_single_quoted(et_dir);
-    let exe_esc = ps_escape_path(streamlink_exe);
-    let exe_dir_esc = ps_escape_path(streamlink_exe.parent().unwrap_or(Path::new(".")));
-
-    let auto_task = if cfg.auto_start {
-        format!(
-            "$act = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '--tray' -WorkingDirectory '{exe_dir_esc}'\n\
-$trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\n\
-$pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\n\
-$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\n\
-Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n"
-        )
-    } else {
-        "Unregister-ScheduledTask -TaskName 'StreamLinkAutoStart' -Confirm:$false -EA 0\n".to_string()
-    };
+    let helper_paths_stage = staging_dir.join("helper_paths.json");
+    let owner_sid = crate::helper_service::get_current_user_sid();
+    let helper_block = crate::helper_service::build_install_helper_ps_block(
+        streamlink_exe,
+        &helper_paths_stage,
+        owner_sid.as_deref(),
+    );
 
     format!(
         "$ErrorActionPreference = 'Continue'\n\
@@ -655,15 +641,15 @@ Start-Sleep -Seconds 1\n\
 if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXITCODE)\" }}\n\
 \n\
 # 5. Retire Legacy Python StreamSync Tasks\n\
-foreach ($oldTask in @('StreamSyncHost','StreamSyncClient')) {{\n\
+foreach ($oldTask in @('StreamSyncHost','StreamSyncClient','StreamLinkAutoStart')) {{\n\
     Stop-ScheduledTask -TaskName $oldTask -EA 0\n\
     Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false -EA 0\n\
 }}\n\
 Get-CimInstance Win32_Process -EA 0 | Where-Object {{ ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') -and $_.CommandLine -like '*stream_sync.py*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA 0 }}\n\
 $global:LASTEXITCODE = 0\n\
 \n\
-# 6. AutoStart Task\n\
-{auto_task}\n\
+# 6. Install Zero-UAC Local Helper Service\n\
+{helper_block}\n\
 $global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_CLIENT_PROVISION_OK'\n",
         wg_port = cfg.wg_port,
@@ -985,6 +971,108 @@ pub fn prepare_host_config(opts: &HostSetupOptions) -> Result<AppConfig, String>
     Ok(cfg)
 }
 
+/// Fast Host config regeneration for refreshing the Link Code (< 5 ms).
+/// Uses local routing-table socket queries + cached probe/existing IPs instead of blocking external HTTP calls.
+pub fn prepare_host_config_fast(
+    opts: &HostSetupOptions,
+    cached_probe: &crate::models::EnvProbeReport,
+    existing: &AppConfig,
+) -> Result<AppConfig, String> {
+    let (host_priv, host_pub) = generate_wg_keypair();
+    let (cli_priv, cli_pub) = generate_wg_keypair();
+    let psk = generate_psk();
+    let sync_token = generate_hex_secret(16);
+    let et_name = format!("sl-{}", generate_hex_secret(4));
+    let et_secret = generate_hex_secret(10);
+
+    let local_v6 = get_outbound_global_ipv6("2400:3200::1").unwrap_or_default();
+    let local_v4 = get_outbound_local_ipv4("223.5.5.5").unwrap_or_default();
+
+    let pub_v6 = if !local_v6.is_empty() {
+        local_v6
+    } else if !cached_probe.public_ipv6.trim().is_empty() {
+        cached_probe.public_ipv6.trim().to_string()
+    } else {
+        existing.host_ipv6_probe.trim().to_string()
+    };
+
+    let local_v4_is_global = local_v4
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_ipv4() && crate::link_code::is_global_ip(ip))
+        .unwrap_or(false);
+    let usable_v4 = if local_v4_is_global {
+        local_v4.clone()
+    } else if !cached_probe.public_ipv4.trim().is_empty()
+        && cached_probe.public_ipv4.trim() == local_v4
+    {
+        cached_probe.public_ipv4.trim().to_string()
+    } else if !existing.host_ipv4_fallback.trim().is_empty()
+        && existing.host_ipv4_fallback.trim() == local_v4
+    {
+        existing.host_ipv4_fallback.trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let et_peers = if opts.network_mode == "direct" {
+        Vec::new()
+    } else if !opts.custom_et_peers.is_empty() {
+        let migrated = migrate_et_peers(opts.custom_et_peers.clone());
+        if migrated.is_empty() {
+            DEFAULT_PUBLIC_ET_PEERS.iter().map(|s| s.to_string()).collect()
+        } else {
+            migrated
+        }
+    } else {
+        DEFAULT_PUBLIC_ET_PEERS.iter().map(|s| s.to_string()).collect()
+    };
+
+    let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "StreamLink-Host".to_string());
+    let payload = LinkCodePayload {
+        v: 1,
+        host_name: host_name.clone(),
+        network_mode: opts.network_mode.clone(),
+        host_ipv4: usable_v4.clone(),
+        host_ipv6: pub_v6.clone(),
+        wg_port: 51820,
+        host_wg_pub: host_pub.clone(),
+        client_wg_priv: cli_priv,
+        client_wg_pub: cli_pub.clone(),
+        wg_psk: psk.clone(),
+        et_name: et_name.clone(),
+        et_secret: et_secret.clone(),
+        sync_port: 51821,
+        sync_token: sync_token.clone(),
+        mic_port: 51822,
+        mic_enabled: opts.mic_enabled,
+        et_peers: et_peers.clone(),
+        signaling_url: opts.signaling_url.trim().to_string(),
+    };
+    let code = encode_link_code(&payload)?;
+
+    let mut cfg = AppConfig::default();
+    cfg.mode = "host".to_string();
+    cfg.display_name = host_name;
+    cfg.network_mode = opts.network_mode.clone();
+    cfg.host_display_mode = opts.host_display_mode.clone();
+    cfg.link_code = code;
+    cfg.wg_privkey = host_priv;
+    cfg.wg_pubkey = host_pub;
+    cfg.peer_wg_pubkey = cli_pub;
+    cfg.wg_psk = psk;
+    cfg.et_dir = resolve_easytier_dir(&existing.et_dir);
+    cfg.et_network_name = et_name;
+    cfg.et_network_secret = et_secret;
+    cfg.custom_et_peers = et_peers;
+    cfg.sync_token = sync_token;
+    cfg.host_ipv4_fallback = usable_v4;
+    cfg.host_ipv6_probe = pub_v6;
+    cfg.mic_enabled = opts.mic_enabled;
+    cfg.auto_start = opts.auto_start;
+    cfg.signaling_url = opts.signaling_url.trim().to_string();
+    Ok(cfg)
+}
+
 pub fn prepare_client_config(opts: &ClientSetupOptions) -> Result<AppConfig, String> {
     let p = decode_link_code(&opts.link_code)?;
     let mut cfg = AppConfig::default();
@@ -1054,6 +1142,7 @@ pub async fn run_host_setup_pipeline(
         &cfg.custom_et_peers,
     );
     std::fs::write(stage_dir.join("et_config.toml"), et_conf.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = crate::helper_service::stage_helper_paths_json(&stage_dir, &cfg)?;
     let _ = patch_local_clash_verge();
 
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("StreamLink.exe"));
@@ -1068,6 +1157,7 @@ pub async fn run_host_setup_pipeline(
         .await
         .map_err(|e| e.to_string())??;
 
+    let _ = crate::helper_service::set_user_autostart_registry(cfg.auto_start, &exe_path);
     save_config(&cfg)?;
     emit(ProvisionProgress { step: 4, total, message: "被控端全部就绪".into(), done: true, error: None });
     Ok(cfg)
@@ -1115,6 +1205,7 @@ pub async fn run_client_setup_pipeline(
         &cfg.custom_et_peers,
     );
     std::fs::write(stage_dir.join("et_config.toml"), et_conf.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = crate::helper_service::stage_helper_paths_json(&stage_dir, &cfg)?;
     let _ = patch_local_clash_verge();
 
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("StreamLink.exe"));
@@ -1129,6 +1220,7 @@ pub async fn run_client_setup_pipeline(
         .await
         .map_err(|e| e.to_string())??;
 
+    let _ = crate::helper_service::set_user_autostart_registry(cfg.auto_start, &exe_path);
     save_config(&cfg)?;
     emit(ProvisionProgress { step: 4, total, message: "主控端连接就绪".into(), done: true, error: None });
     Ok(cfg)
@@ -1153,6 +1245,126 @@ pub fn open_browser_url(url: &str) -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    Ok(())
+}
+
+/// Fast zero-UAC host tunnel reapply:
+/// 1) If StreamLinkHelper is running and up to date -> call via localhost IPC (~1.0-1.5s, zero UAC).
+/// 2) If already elevated (is_admin) -> execute native parallel reload directly + silently refresh helper in background.
+/// 3) Otherwise -> install/upgrade StreamLinkHelper once (1 UAC), then execute fast parallel reload via helper.
+pub fn reapply_host_tunnels_smart(cfg: &AppConfig, exe_path: &Path) -> Result<(u64, bool, bool), String> {
+    let t0 = std::time::Instant::now();
+    let payload = crate::helper_service::ReapplyTunnelsPayload::from_config(cfg);
+
+    if crate::helper_service::is_helper_ready_for(cfg) {
+        let resp = crate::helper_service::call_helper(
+            crate::helper_service::HelperAction::ReapplyHostTunnels { payload },
+            Duration::from_secs(20),
+        )?;
+        if resp.ok {
+            return Ok((t0.elapsed().as_millis() as u64, true, false));
+        }
+        return Err(format!("后台助手重载隧道失败: {}", resp.message));
+    }
+
+    if crate::win32_media::is_admin() {
+        let paths = crate::helper_service::HelperPaths::from_config(cfg);
+        crate::helper_service::execute_reapply_host_tunnels_native(&paths, &payload)?;
+        let cfg_bg = cfg.clone();
+        let exe_bg = exe_path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = crate::helper_service::install_or_upgrade_helper_elevated(&cfg_bg, &exe_bg);
+        });
+        return Ok((t0.elapsed().as_millis() as u64, false, true));
+    }
+
+    match crate::helper_service::install_or_upgrade_helper_elevated(cfg, exe_path) {
+        Ok(()) => {
+            if crate::helper_service::is_helper_ready_for(cfg) {
+                let resp = crate::helper_service::call_helper(
+                    crate::helper_service::HelperAction::ReapplyHostTunnels { payload },
+                    Duration::from_secs(20),
+                )?;
+                if resp.ok {
+                    return Ok((t0.elapsed().as_millis() as u64, true, true));
+                }
+                return Err(format!("后台助手重载隧道失败: {}", resp.message));
+            }
+            reapply_host_tunnels_elevated(cfg)?;
+            Ok((t0.elapsed().as_millis() as u64, false, false))
+        }
+        Err(e) => {
+            if e.contains("取消") || e.contains("未获得管理员") {
+                return Err(e);
+            }
+            reapply_host_tunnels_elevated(cfg)?;
+            Ok((t0.elapsed().as_millis() as u64, false, false))
+        }
+    }
+}
+
+pub fn apply_apollo_display_mode_smart(
+    cfg: &AppConfig,
+    mode: &str,
+    exe_path: &Path,
+) -> Result<(), String> {
+    if crate::helper_service::is_helper_ready_for(cfg) {
+        let resp = crate::helper_service::call_helper(
+            crate::helper_service::HelperAction::SetApolloDisplayMode {
+                mode: mode.to_string(),
+            },
+            Duration::from_secs(12),
+        )?;
+        if resp.ok {
+            return Ok(());
+        }
+        return Err(format!("切换屏幕模式失败: {}", resp.message));
+    }
+
+    if crate::win32_media::is_admin() {
+        crate::helper_service::execute_set_apollo_display_mode_native(
+            r"C:\Program Files\Apollo\config\sunshine.conf",
+            mode,
+        )?;
+        return Ok(());
+    }
+
+    match crate::helper_service::install_or_upgrade_helper_elevated(cfg, exe_path) {
+        Ok(()) => {
+            if crate::helper_service::is_helper_ready_for(cfg) {
+                let resp = crate::helper_service::call_helper(
+                    crate::helper_service::HelperAction::SetApolloDisplayMode {
+                        mode: mode.to_string(),
+                    },
+                    Duration::from_secs(12),
+                )?;
+                if resp.ok {
+                    return Ok(());
+                }
+                return Err(format!("切换屏幕模式失败: {}", resp.message));
+            }
+            apply_apollo_display_mode_elevated(mode)
+        }
+        Err(e) => {
+            if e.contains("取消") || e.contains("未获得管理员") {
+                return Err(e);
+            }
+            apply_apollo_display_mode_elevated(mode)
+        }
+    }
+}
+
+pub fn apply_auto_start_smart(enabled: bool, exe_path: &Path) -> Result<(), String> {
+    crate::helper_service::set_user_autostart_registry(enabled, exe_path)?;
+    // Clean up any legacy elevated StreamLinkAutoStart task silently when possible
+    if crate::win32_media::is_admin() {
+        let _ = crate::helper_service::execute_clear_legacy_autostart_native();
+    } else {
+        let _ = crate::helper_service::call_helper(
+            crate::helper_service::HelperAction::ClearLegacyAutostart,
+            Duration::from_secs(3),
+        );
+    }
     Ok(())
 }
 
@@ -1189,28 +1401,6 @@ Get-Service | Where-Object {{ $_.Name -match 'apollo|sunshine' }} | ForEach-Obje
     );
     std::fs::write(&ps1, body.as_bytes()).map_err(|e| e.to_string())?;
     run_elevated_powershell_and_wait(&ps1, &marker, "DISP_OK")
-}
-
-pub fn apply_auto_start_elevated(enabled: bool, exe_path: &Path) -> Result<(), String> {
-    let stage_dir = streamlink_data_dir().join("staging");
-    std::fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
-    let ps1 = stage_dir.join("set_autostart.ps1");
-    let marker = stage_dir.join("set_autostart.done");
-    let exe_esc = ps_escape_path(exe_path);
-    let exe_dir_esc = ps_escape_path(exe_path.parent().unwrap_or(Path::new(".")));
-    let body = if enabled {
-        format!(
-            "$act = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '--tray' -WorkingDirectory '{exe_dir_esc}'\n\
-$trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\n\
-$pri = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest\n\
-$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\n\
-Register-ScheduledTask -TaskName 'StreamLinkAutoStart' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null\n"
-        )
-    } else {
-        "Unregister-ScheduledTask -TaskName 'StreamLinkAutoStart' -Confirm:$false -EA 0\n".to_string()
-    };
-    std::fs::write(&ps1, body.as_bytes()).map_err(|e| e.to_string())?;
-    run_elevated_powershell_and_wait(&ps1, &marker, "AUTO_OK")
 }
 
 #[cfg(test)]
@@ -1279,6 +1469,16 @@ mod tests {
         assert!(reapply_ps.contains("STREAMLINK_HOST_REAPPLY_OK"));
         assert!(!reapply_ps.contains("Apollo-0.4.6.exe"), "reapply must not touch installers");
 
+        let helper_ps = crate::helper_service::build_install_helper_ps_block(
+            &exe,
+            &st.join("helper_paths.json"),
+            Some("S-1-5-21-100-200-300-1001"),
+        );
+        assert!(helper_ps.is_ascii(), "Helper PS1 must stay pure ASCII for PS 5.1");
+        assert!(helper_ps.contains("O''Brien"));
+        assert!(!helper_ps.contains("&&"), "PS 5.1 forbids &&");
+        assert!(!helper_ps.contains("||"), "PS 5.1 forbids ||");
+
         let strip_cs = |s: &str| -> String {
             if let (Some(a), Some(b)) = (s.find("$cs = @'"), s.find("'@")) {
                 format!("{}{}", &s[..a], &s[b + 2..])
@@ -1299,6 +1499,7 @@ mod tests {
             ("host.ps1", &host_ps),
             ("client.ps1", &cli_ps),
             ("reapply.ps1", &reapply_ps),
+            ("install_helper.ps1", &helper_ps),
         ] {
             let p = dir.join(name);
             std::fs::write(&p, txt.as_bytes()).unwrap();
@@ -1318,6 +1519,28 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prepare_host_config_fast_is_non_blocking_and_valid() {
+        let mut probe = crate::models::EnvProbeReport::default();
+        probe.public_ipv6 = "2400:3200::1".to_string();
+        let existing = AppConfig::default();
+        let opts = HostSetupOptions {
+            network_mode: "all_scenario".to_string(),
+            mic_enabled: true,
+            host_display_mode: "only_virtual".to_string(),
+            auto_start: true,
+            signaling_url: String::new(),
+            custom_et_peers: Vec::new(),
+        };
+        let t0 = std::time::Instant::now();
+        let cfg = prepare_host_config_fast(&opts, &probe, &existing).expect("fast host config");
+        assert!(t0.elapsed() < Duration::from_secs(1), "fast host config must not block on HTTP");
+        assert!(cfg.link_code.starts_with("SL1-"));
+        let decoded = decode_link_code(&cfg.link_code).expect("decode fast link code");
+        assert_eq!(decoded.et_name, cfg.et_network_name);
+        assert_eq!(decoded.sync_token, cfg.sync_token);
     }
 
     #[test]

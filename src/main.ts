@@ -13,6 +13,8 @@ interface InstalledApps {
 
 interface EnvProbeReport {
   is_admin: boolean;
+  helper_ready?: boolean;
+  helper_version?: string;
   hostname: string;
   local_ipv4: string;
   local_ipv6: string;
@@ -31,6 +33,13 @@ interface EnvProbeReport {
   clash_conflict: boolean;
   can_adopt_existing: boolean;
   existing_role_hint: string;
+}
+
+interface RefreshLinkCodeResult {
+  config: AppConfig;
+  elapsed_ms: number;
+  used_helper: boolean;
+  helper_just_installed: boolean;
 }
 
 interface RuntimeTelemetry {
@@ -631,8 +640,8 @@ function renderConsole(): string {
             <div style="font-size:12px;color:var(--muted);margin-top:3px">被控主机</div>
           </div>
           <div class="segmented">
-            <button class="seg-btn ${cfg.host_display_mode === "only_virtual" ? "active" : ""}" type="button" id="disp-only" ${dispBusy ? "disabled" : ""}>${dispBusy && busyDisplayTarget === "only_virtual" ? "授权中..." : "熄屏保护"}</button>
-            <button class="seg-btn ${cfg.host_display_mode === "keep_physical" ? "active" : ""}" type="button" id="disp-keep" ${dispBusy ? "disabled" : ""}>${dispBusy && busyDisplayTarget === "keep_physical" ? "授权中..." : "保持亮屏"}</button>
+            <button class="seg-btn ${cfg.host_display_mode === "only_virtual" ? "active" : ""}" type="button" id="disp-only" ${dispBusy ? "disabled" : ""}>${dispBusy && busyDisplayTarget === "only_virtual" ? (p.helper_ready ? "切换中..." : "授权中...") : "熄屏保护"}</button>
+            <button class="seg-btn ${cfg.host_display_mode === "keep_physical" ? "active" : ""}" type="button" id="disp-keep" ${dispBusy ? "disabled" : ""}>${dispBusy && busyDisplayTarget === "keep_physical" ? (p.helper_ready ? "切换中..." : "授权中...") : "保持亮屏"}</button>
           </div>
         </div>
         ${
@@ -640,7 +649,7 @@ function renderConsole(): string {
             ? `<div class="code-box">${esc(cfg.link_code)}</div>
                <div class="row">
                  <button class="btn btn-primary" type="button" style="flex:1" id="btn-copy-code">复制连接码</button>
-                 <button class="btn btn-ghost" type="button" id="btn-new-code" ${newCodeBusy ? "disabled" : ""}>${newCodeBusy ? "更新中..." : "刷新连接码"}</button>
+                 <button class="btn btn-ghost" type="button" id="btn-new-code" ${newCodeBusy ? "disabled" : ""}>${newCodeBusy ? "刷新中..." : "刷新连接码"}</button>
                </div>`
             : `<button class="btn btn-primary btn-hero" type="button" id="btn-new-code" ${newCodeBusy ? "disabled" : ""}>${newCodeBusy ? "生成中..." : "生成专属连接码"}</button>`
         }
@@ -666,6 +675,10 @@ function renderConsole(): string {
     ? `${p.public_ipv4}${p.has_public_ipv4 ? " (公网)" : " (NAT)"}`
     : p.local_ipv4 || "-";
 
+  const helperStatusText = p.helper_ready
+    ? `运行中${p.helper_version ? ` (v${p.helper_version})` : ""}`
+    : "首次刷新或配置时自动启用";
+
   const drawerContent = drawerOpen
     ? `
       <div class="card" style="gap:12px">
@@ -685,6 +698,10 @@ function renderConsole(): string {
           <div class="diag-item">
             <div class="diag-label">本机出口</div>
             <div class="diag-val">${esc(v4Summary)} / ${p.has_ipv6 ? "IPv6 就绪" : "无 IPv6"}</div>
+          </div>
+          <div class="diag-item" style="grid-column:span 2">
+            <div class="diag-label">本地免弹窗助手</div>
+            <div class="diag-val">${esc(helperStatusText)}</div>
           </div>
         </div>
         <div>
@@ -727,7 +744,7 @@ function renderConsole(): string {
       </button>
       <button class="toggle-tile ${cfg.auto_start ? "on" : ""}" type="button" id="tog-auto" ${autoStartBusy ? "disabled" : ""}>
         <div class="toggle-title">开机自启</div>
-        <div class="toggle-state"><span class="dot" style="background:currentColor"></span>${autoStartBusy ? "授权中..." : cfg.auto_start ? "已启用" : "未开启"}</div>
+        <div class="toggle-state"><span class="dot" style="background:currentColor"></span>${autoStartBusy ? "保存中..." : cfg.auto_start ? "已启用" : "未开启"}</div>
       </button>
     </div>
     <button class="drawer-toggle" type="button" id="btn-drawer">
@@ -977,7 +994,7 @@ function bindEvents() {
     void runAction(
       "new-code",
       async () => {
-        await invoke("generate_fresh_link_code", {
+        const res = await invoke<RefreshLinkCodeResult>("generate_fresh_link_code", {
           options: {
             network_mode: cfg.network_mode,
             mic_enabled: cfg.mic_enabled,
@@ -988,7 +1005,12 @@ function bindEvents() {
           }
         });
         await refreshState();
-        showToast("已生成新连接码");
+        const sec = (Math.max(100, res.elapsed_ms) / 1000).toFixed(1);
+        if (res.helper_just_installed) {
+          showToast(`已生成新连接码（免弹窗助手已启用，以后刷新不再弹窗）`);
+        } else {
+          showToast(`已生成新连接码（${sec} 秒）`);
+        }
       },
       "生成连接码失败"
     );

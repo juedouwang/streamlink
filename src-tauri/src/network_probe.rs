@@ -154,6 +154,21 @@ pub fn ping_rtt_ms(ip: &str, count: u32, timeout_ms: u32) -> Option<u32> {
 }
 
 pub fn get_runtime_wg_endpoint(wg_exe: &str, iface: &str, peer_pubkey: &str) -> Option<String> {
+    if !is_admin() {
+        if let Ok(resp) = crate::helper_service::call_helper(
+            crate::helper_service::HelperAction::GetWgEndpoint {
+                peer_pubkey: peer_pubkey.to_string(),
+            },
+            Duration::from_millis(1200),
+        ) {
+            if resp.ok {
+                return resp
+                    .data
+                    .and_then(|v| v.get("endpoint").and_then(|e| e.as_str()).map(|s| s.to_string()))
+                    .filter(|s| !s.is_empty());
+            }
+        }
+    }
     let exe = if Path::new(wg_exe).exists() {
         wg_exe
     } else {
@@ -568,8 +583,15 @@ pub fn probe_environment(cfg: &AppConfig) -> EnvProbeReport {
         None => (false, String::new()),
     };
 
+    let (helper_ready, helper_version) = match crate::helper_service::probe_helper_status() {
+        Some((ver, _)) => (true, ver),
+        None => (false, String::new()),
+    };
+
     EnvProbeReport {
         is_admin: is_admin(),
+        helper_ready,
+        helper_version,
         hostname: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string()),
         local_ipv4: local_v4,
         local_ipv6: local_v6,

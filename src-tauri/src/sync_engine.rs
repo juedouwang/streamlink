@@ -128,6 +128,18 @@ pub fn unpack_clipboard(meta: &serde_json::Value, payload: &[u8]) -> HashMap<Str
 }
 
 pub fn control_wg_service(iface: &str, action: &str) -> bool {
+    if !crate::win32_media::is_admin() {
+        if let Ok(resp) = crate::helper_service::call_helper(
+            crate::helper_service::HelperAction::ControlWgService {
+                service_action: action.to_string(),
+            },
+            Duration::from_secs(6),
+        ) {
+            if resp.ok {
+                return true;
+            }
+        }
+    }
     let svc = format!("WireGuardTunnel${iface}");
     Command::new("net")
         .args([action, &svc])
@@ -145,6 +157,20 @@ pub fn hot_update_wireguard_endpoint(
     wg_port: u16,
     conf_path: &str,
 ) -> bool {
+    if !crate::win32_media::is_admin() {
+        if let Ok(resp) = crate::helper_service::call_helper(
+            crate::helper_service::HelperAction::UpdateWgEndpoint {
+                peer_pubkey: peer_pubkey.to_string(),
+                new_ip: new_ip.to_string(),
+                wg_port,
+            },
+            Duration::from_secs(4),
+        ) {
+            if resp.ok {
+                return true;
+            }
+        }
+    }
     let Ok(ep) = crate::link_code::format_endpoint(new_ip, wg_port) else {
         return false;
     };

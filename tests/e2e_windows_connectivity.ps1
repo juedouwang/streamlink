@@ -713,6 +713,79 @@ try {
         Remove-Item -Recurse -Force $wgStageDir -ErrorAction SilentlyContinue
     }
 
+    # =========================================================================
+    # STEP F: Real StreamLinkHelper Windows Service + Fast Parallel Reapply E2E
+    # =========================================================================
+    Write-Step "Step F: Real StreamLinkHelper Windows Service & Fast Parallel Reapply E2E"
+    try {
+        $instHelper = Invoke-NativeProcess -FilePath $resolvedExe -Arguments @('--install-helper-e2e', $etDir) -TimeoutSeconds 60
+        if ($instHelper.Stdout) { Write-Host $instHelper.Stdout.TrimEnd() }
+        if ($instHelper.Stderr) { Write-Host ("[STDERR] " + $instHelper.Stderr.TrimEnd()) }
+        if ($instHelper.ExitCode -ne 0) {
+            throw ("Step F failed: --install-helper-e2e exited with code " + $instHelper.ExitCode)
+        }
+        if ($instHelper.Stdout -notmatch 'HELPER INSTALL E2E OK!') {
+            throw "Step F failed: stdout missing 'HELPER INSTALL E2E OK!'"
+        }
+
+        $helperSvc = Get-Service -Name 'StreamLinkHelper' -ErrorAction Stop
+        if ($helperSvc.Status -ne 'Running') {
+            throw ("Step F failed: StreamLinkHelper service is not Running (Status=" + $helperSvc.Status + ")")
+        }
+        if (-not (Test-Path 'C:\ProgramData\StreamLink\ipc\runtime.json')) {
+            throw "Step F failed: C:\ProgramData\StreamLink\ipc\runtime.json missing"
+        }
+
+        # Pass 1: Cold reapply via IPC (installs easytier service & wg_v6 in parallel)
+        $ipc1 = Invoke-NativeProcess -FilePath $resolvedExe -Arguments @('--test-helper-ipc') -TimeoutSeconds 60
+        if ($ipc1.Stdout) { Write-Host ("[Pass 1] " + $ipc1.Stdout.TrimEnd()) }
+        if ($ipc1.Stderr) { Write-Host ("[STDERR] " + $ipc1.Stderr.TrimEnd()) }
+        if ($ipc1.ExitCode -ne 0 -or $ipc1.Stdout -notmatch 'HELPER IPC E2E OK!') {
+            throw ("Step F Pass 1 failed (exit=" + $ipc1.ExitCode + ")")
+        }
+
+        $etSvc1 = Get-Service -Name 'easytier' -ErrorAction Stop
+        $wgSvc1 = Get-Service -Name $wgSvcName -ErrorAction Stop
+        if ($etSvc1.Status -ne 'Running' -or $wgSvc1.Status -ne 'Running') {
+            throw ("Step F Pass 1 failed: services not running (et=" + $etSvc1.Status + ", wg=" + $wgSvc1.Status + ")")
+        }
+
+        # Pass 2: Warm fast-path reapply via IPC (in-place EasyTier restart + parallel WG reload)
+        $ipc2 = Invoke-NativeProcess -FilePath $resolvedExe -Arguments @('--test-helper-ipc') -TimeoutSeconds 60
+        if ($ipc2.Stdout) { Write-Host ("[Pass 2] " + $ipc2.Stdout.TrimEnd()) }
+        if ($ipc2.Stderr) { Write-Host ("[STDERR] " + $ipc2.Stderr.TrimEnd()) }
+        if ($ipc2.ExitCode -ne 0 -or $ipc2.Stdout -notmatch 'HELPER IPC E2E OK!') {
+            throw ("Step F Pass 2 failed (exit=" + $ipc2.ExitCode + ")")
+        }
+
+        $etSvc2 = Get-Service -Name 'easytier' -ErrorAction Stop
+        $wgSvc2 = Get-Service -Name $wgSvcName -ErrorAction Stop
+        if ($etSvc2.Status -ne 'Running' -or $wgSvc2.Status -ne 'Running') {
+            throw ("Step F Pass 2 failed: services not running (et=" + $etSvc2.Status + ", wg=" + $wgSvc2.Status + ")")
+        }
+        Write-Host "[PASS] Step F completed (StreamLinkHelper SCM service + fast parallel tunnel reapply verified)."
+    } finally {
+        try {
+            if (Get-Service -Name 'StreamLinkHelper' -ErrorAction SilentlyContinue) {
+                Stop-Service -Name 'StreamLinkHelper' -Force -ErrorAction SilentlyContinue
+                & sc.exe delete StreamLinkHelper 2>&1 | Out-Null
+            }
+            if (Get-Service -Name 'easytier' -ErrorAction SilentlyContinue) {
+                Stop-Service -Name 'easytier' -Force -ErrorAction SilentlyContinue
+                if (Test-Path $etCli) { & $etCli service uninstall 2>&1 | Out-Null }
+                & sc.exe delete easytier 2>&1 | Out-Null
+            }
+            Get-Process -Name 'easytier-core' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            if (Get-Service -Name $wgSvcName -ErrorAction SilentlyContinue) {
+                & $wgExe /uninstalltunnelservice $wgIface 2>&1 | Out-Null
+            }
+            Remove-Item -Recurse -Force 'C:\ProgramData\StreamLink' -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force 'C:\Tools\WireGuard' -ErrorAction SilentlyContinue
+        } catch {
+            Write-Host ("[CLEANUP] Step F warning: " + $_.Exception.Message)
+        }
+    }
+
     Write-Step "ALL WINDOWS E2E CONNECTIVITY CHECKS PASSED!"
 } finally {
     Remove-Item -Recurse -Force $workDir -ErrorAction SilentlyContinue

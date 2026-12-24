@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod helper_service;
 mod link_code;
 mod models;
 mod network_probe;
@@ -11,13 +12,14 @@ mod win32_media;
 use link_code::{decode_link_code, is_ipv4_endpoint, persist_wg_conf_endpoint};
 use models::{
     load_config, save_config, AppConfig, AppStateSnapshot, ClientSetupOptions, EnvProbeReport,
-    HostSetupOptions, LinkCodePayload, RuntimeTelemetry, DEFAULT_PUBLIC_ET_PEERS,
+    HostSetupOptions, LinkCodePayload, RefreshLinkCodeResult, RuntimeTelemetry,
+    DEFAULT_PUBLIC_ET_PEERS,
 };
 use network_probe::{detect_existing_config_readonly, probe_environment};
 use provisioner::{
-    apply_apollo_display_mode_elevated, apply_auto_start_elevated, launch_moonlight_desktop,
-    open_browser_url, patch_local_clash_verge, prepare_host_config, reapply_host_tunnels_elevated,
-    run_client_setup_pipeline, run_host_setup_pipeline,
+    apply_apollo_display_mode_smart, apply_auto_start_smart, launch_moonlight_desktop,
+    open_browser_url, patch_local_clash_verge, prepare_host_config_fast,
+    reapply_host_tunnels_smart, run_client_setup_pipeline, run_host_setup_pipeline,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -161,13 +163,18 @@ async fn setup_client(
 
 #[tauri::command]
 async fn generate_fresh_link_code(
+    app: tauri::AppHandle,
     state: State<'_, SharedState>,
     options: HostSetupOptions,
-) -> Result<AppConfig, String> {
+) -> Result<RefreshLinkCodeResult, String> {
     let existing = load_config();
-    let mut cfg = tokio::task::spawn_blocking(move || prepare_host_config(&options))
-        .await
-        .map_err(|e| e.to_string())??;
+    let cached_probe = state.probe_cache.lock().unwrap().clone();
+    let existing_for_prep = existing.clone();
+    let mut cfg = tokio::task::spawn_blocking(move || {
+        prepare_host_config_fast(&options, &cached_probe, &existing_for_prep)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if existing.mode == "host" {
         if !existing.wg_exe.trim().is_empty() {
             cfg.wg_exe = existing.wg_exe;
@@ -189,19 +196,43 @@ async fn generate_fresh_link_code(
     }
     cfg.et_dir = provisioner::resolve_easytier_dir(&existing.et_dir);
     // Apply new wg_v6.conf & EasyTier config.toml and restart services BEFORE persisting config.json.
-    // If the user cancels UAC or service restart fails, the previous working config stays intact.
+    // Uses zero-UAC StreamLinkHelper (~1.0-1.5s) once installed; if user cancels first-time UAC,
+    // the previous working config stays completely intact.
     let cfg_apply = cfg.clone();
-    tokio::task::spawn_blocking(move || reapply_host_tunnels_elevated(&cfg_apply))
-        .await
-        .map_err(|e| e.to_string())??;
+    let exe_path =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("StreamLink.exe"));
+    let (elapsed_ms, used_helper, helper_just_installed) =
+        tokio::task::spawn_blocking(move || reapply_host_tunnels_smart(&cfg_apply, &exe_path))
+            .await
+            .map_err(|e| e.to_string())??;
 
     save_config(&cfg)?;
     state.sync.restart(cfg.clone());
-    let cfg_probe = cfg.clone();
-    if let Ok(rep) = tokio::task::spawn_blocking(move || probe_environment(&cfg_probe)).await {
-        *state.probe_cache.lock().unwrap() = rep;
+
+    // Update helper status immediately in cache and run full network probe asynchronously
+    // so the UI returns in ~1-2s instead of blocking on external pings/HTTP probes.
+    if used_helper || helper_just_installed {
+        if let Ok(mut p) = state.probe_cache.lock() {
+            p.helper_ready = true;
+            p.helper_version = helper_service::HELPER_VERSION.to_string();
+        }
     }
-    Ok(cfg)
+    let cfg_probe = cfg.clone();
+    let app_bg = app.clone();
+    std::thread::spawn(move || {
+        let rep = probe_environment(&cfg_probe);
+        if let Some(st) = app_bg.try_state::<SharedState>() {
+            *st.probe_cache.lock().unwrap() = rep.clone();
+        }
+        let _ = app_bg.emit("env-probed", rep);
+    });
+
+    Ok(RefreshLinkCodeResult {
+        config: cfg,
+        elapsed_ms,
+        used_helper,
+        helper_just_installed,
+    })
 }
 
 #[tauri::command]
@@ -252,7 +283,10 @@ async fn set_host_display_mode(mode: String) -> Result<AppConfig, String> {
         "only_virtual".to_string()
     };
     let m = cfg.host_display_mode.clone();
-    tokio::task::spawn_blocking(move || apply_apollo_display_mode_elevated(&m))
+    let cfg_apply = cfg.clone();
+    let exe =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("StreamLink.exe"));
+    tokio::task::spawn_blocking(move || apply_apollo_display_mode_smart(&cfg_apply, &m, &exe))
         .await
         .map_err(|e| e.to_string())??;
     save_config(&cfg)?;
@@ -263,7 +297,7 @@ async fn set_host_display_mode(mode: String) -> Result<AppConfig, String> {
 async fn toggle_auto_start(enabled: bool) -> Result<AppConfig, String> {
     let mut cfg = load_config();
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("StreamLink.exe"));
-    tokio::task::spawn_blocking(move || apply_auto_start_elevated(enabled, &exe))
+    tokio::task::spawn_blocking(move || apply_auto_start_smart(enabled, &exe))
         .await
         .map_err(|e| e.to_string())??;
     cfg.auto_start = enabled;
@@ -612,11 +646,105 @@ fn run_cli_render_e2e_configs(out_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn run_cli_install_helper_e2e(et_dir: &str) -> Result<(), String> {
+    let mut cfg = AppConfig::default();
+    cfg.et_dir = et_dir.trim().to_string();
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    helper_service::install_or_upgrade_helper_elevated(&cfg, &exe)?;
+    let (ver, paths) = helper_service::probe_helper_status()
+        .ok_or_else(|| "StreamLinkHelper installed but Ping failed".to_string())?;
+    if ver != helper_service::HELPER_VERSION {
+        return Err(format!("Helper version mismatch: {ver}"));
+    }
+    println!(
+        "HELPER INSTALL E2E OK! version={ver} et_dir={} wg_conf={}",
+        paths.et_dir, paths.wg_conf_path
+    );
+    Ok(())
+}
+
+fn run_cli_test_helper_ipc() -> Result<(), String> {
+    let (ver, paths) = helper_service::probe_helper_status()
+        .ok_or_else(|| "StreamLinkHelper not reachable via IPC".to_string())?;
+    if ver != helper_service::HELPER_VERSION {
+        return Err(format!("Helper version mismatch: {ver}"));
+    }
+    let (hpriv, _hpub) = link_code::generate_wg_keypair();
+    let (_cpriv, cpub) = link_code::generate_wg_keypair();
+    let psk = link_code::generate_psk();
+    let et_name = format!("sl-e2e-{}", link_code::generate_hex_secret(4));
+    let et_secret = link_code::generate_hex_secret(10);
+    let payload = helper_service::ReapplyTunnelsPayload {
+        display_name: "E2E-HELPER-HOST".to_string(),
+        wg_privkey: hpriv,
+        peer_wg_pubkey: cpub,
+        wg_psk: psk,
+        wg_port: 51820,
+        et_network_name: et_name.clone(),
+        et_network_secret: et_secret,
+        custom_et_peers: Vec::new(),
+    };
+    let t0 = std::time::Instant::now();
+    let resp = helper_service::call_helper(
+        helper_service::HelperAction::ReapplyHostTunnels { payload },
+        Duration::from_secs(20),
+    )?;
+    if !resp.ok {
+        return Err(format!("Helper ReapplyHostTunnels failed: {}", resp.message));
+    }
+    let elapsed_ms = t0.elapsed().as_millis();
+    // Verify config.toml on disk actually received the brand-new et_name
+    let et_conf_path = Path::new(&paths.et_dir).join("config.toml");
+    let et_conf = std::fs::read_to_string(&et_conf_path)
+        .map_err(|e| format!("Failed reading {}: {e}", et_conf_path.display()))?;
+    if !et_conf.contains(&et_name) {
+        return Err("EasyTier config.toml was not updated with new network name".to_string());
+    }
+    // Verify invalid mode is rejected by allowlist guard
+    let bad_mode = helper_service::call_helper(
+        helper_service::HelperAction::SetApolloDisplayMode {
+            mode: "invalid_test".to_string(),
+        },
+        Duration::from_secs(5),
+    )?;
+    if bad_mode.ok {
+        return Err("Helper should have rejected invalid Apollo display mode".to_string());
+    }
+    println!(
+        "HELPER IPC E2E OK! version={ver} elapsed_ms={elapsed_ms} helper_ms={} detail=\"{}\" et_net={et_name}",
+        resp.elapsed_ms,
+        resp.message
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--helper-service") {
+        if let Err(e) = helper_service::run_windows_service() {
+            eprintln!("HELPER SERVICE FAILED: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--self-test") {
         if let Err(e) = run_cli_self_test() {
             eprintln!("SELF-TEST FAILED: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(et_res) = find_cli_arg_value(&args, "--install-helper-e2e") {
+        let res = et_res.and_then(|dir| run_cli_install_helper_e2e(&dir));
+        if let Err(e) = res {
+            eprintln!("INSTALL HELPER E2E FAILED: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--test-helper-ipc") {
+        if let Err(e) = run_cli_test_helper_ipc() {
+            eprintln!("HELPER IPC E2E FAILED: {e}");
             std::process::exit(1);
         }
         return;

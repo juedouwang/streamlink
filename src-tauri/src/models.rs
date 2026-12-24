@@ -166,8 +166,11 @@ pub struct InstalledApps {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct EnvProbeReport {
     pub is_admin: bool,
+    pub helper_ready: bool,
+    pub helper_version: String,
     pub hostname: String,
     pub local_ipv4: String,
     pub local_ipv6: String,
@@ -186,6 +189,14 @@ pub struct EnvProbeReport {
     pub clash_conflict: bool,
     pub can_adopt_existing: bool,
     pub existing_role_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshLinkCodeResult {
+    pub config: AppConfig,
+    pub elapsed_ms: u64,
+    pub used_helper: bool,
+    pub helper_just_installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

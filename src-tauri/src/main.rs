@@ -265,6 +265,18 @@ fn guard_launch(target: StreamTarget, launch_id: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn active_stream_result(path: &str) -> LaunchDesktopResult {
+    LaunchDesktopResult {
+        mode: "already_streaming".into(),
+        target_ip: String::new(),
+        message: if path.is_empty() || path == "unknown" {
+            "远程桌面已经连接，直接使用 Moonlight 即可".into()
+        } else {
+            format!("远程桌面已经连接（{path}），直接使用 Moonlight 即可")
+        },
+    }
+}
+
 struct LaunchLease {
     sync: Arc<SyncController>,
     connection: u64,
@@ -309,7 +321,10 @@ fn launch_worker(sync: Arc<SyncController>, direct: bool) -> Result<LaunchDeskto
     }
     sync.recheck();
     let t = sync.snapshot_telemetry();
-    if matches!(t.apollo_session.as_str(), "starting" | "active" | "ending") {
+    if t.apollo_session == "active" {
+        return Ok(active_stream_result(&t.apollo_stream_path));
+    }
+    if matches!(t.apollo_session.as_str(), "starting" | "ending") {
         return Err(format!(
             "Apollo {} on {}",
             t.apollo_session, t.apollo_stream_path
@@ -1178,6 +1193,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_active_stream_is_reported_as_success() {
+        let result = active_stream_result("wg127");
+        assert_eq!(result.mode, "already_streaming");
+        assert!(result.message.contains("wg127"));
+        assert!(result.message.contains("Moonlight"));
+    }
 
     #[test]
     fn test_resolve_preferred_host_ip_precedence() {

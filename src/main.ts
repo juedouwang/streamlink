@@ -634,6 +634,7 @@ function renderConsole(): string {
   const dispBusy = isBusy("display-mode");
   const newCodeBusy = isBusy("new-code");
   const launchBusy = isBusy("launch-desktop");
+  const streamActive = ["starting", "active", "ending"].includes(rt.apollo_session ?? "");
   const openPinBusy = isBusy("open-pin");
   const forceV6Busy = isBusy("force-v6");
   const togglesBusy = isBusy("toggles");
@@ -687,7 +688,7 @@ function renderConsole(): string {
             ${rt.carrier_state === "ipv4_fallback" ? `<button class="btn btn-sm btn-primary" type="button" id="btn-force-v6" ${forceV6Busy ? "disabled" : ""}>${forceV6Busy ? "切换中..." : "切回 IPv6"}</button>` : ""}
           </div>
         </div>
-        <button class="btn btn-primary btn-hero" type="button" id="btn-launch-desktop" ${launchBusy ? "disabled" : ""}>${launchBusy ? "正在启动..." : "进入远程桌面"}</button>
+        <button class="btn btn-primary btn-hero" type="button" id="btn-launch-desktop" ${launchBusy || streamActive ? "disabled" : ""}>${launchBusy ? "正在启动..." : streamActive ? "远程桌面已连接" : "进入远程桌面"}</button>
       </div>
     `;
 
@@ -696,7 +697,7 @@ function renderConsole(): string {
     : p.local_ipv4 || "-";
 
   const helper = p.helper_needs_upgrade ? "需要升级" : p.helper_compatible
-    ? `v${p.helper_version || "1.1.9"} · 兼容` : "未就绪";
+    ? `v${p.helper_version || "1.1.10"} · 兼容` : "未就绪";
   const gate = rt.apollo_gate_126 ? {
     allowed: "允许", blocked_new_126: "限制新连接", direct_blocked_126: "纯直连限制", degraded: "降级"
   }[rt.apollo_gate_126] : "待确认";

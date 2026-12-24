@@ -178,9 +178,6 @@ async fn generate_fresh_link_code(
         if !existing.wg_conf_path.trim().is_empty() {
             cfg.wg_conf_path = existing.wg_conf_path;
         }
-        if !existing.et_dir.trim().is_empty() {
-            cfg.et_dir = existing.et_dir;
-        }
         cfg.clipboard_enabled = existing.clipboard_enabled;
         cfg.mic_gate_mode = existing.mic_gate_mode;
         cfg.mic_output_device = existing.mic_output_device;
@@ -190,6 +187,7 @@ async fn generate_fresh_link_code(
             cfg.apollo_log_path = existing.apollo_log_path;
         }
     }
+    cfg.et_dir = provisioner::resolve_easytier_dir(&existing.et_dir);
     // Apply new wg_v6.conf & EasyTier config.toml and restart services BEFORE persisting config.json.
     // If the user cancels UAC or service restart fails, the previous working config stays intact.
     let cfg_apply = cfg.clone();

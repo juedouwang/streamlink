@@ -499,15 +499,22 @@ New-NetFirewallRule -DisplayName 'EasyTier-TCP-11010' -Direction Inbound -Action
 New-NetFirewallRule -DisplayName 'EasyTier-Core-In' -Direction Inbound -Action Allow -Program (Join-Path $etDir 'easytier-core.exe') -Profile Any | Out-Null\n\
 New-NetFirewallRule -DisplayName 'EasyTier-VLAN-ICMP' -Direction Inbound -Action Allow -Protocol ICMPv4 -RemoteAddress '10.126.126.0/24' -Profile Any | Out-Null\n\
 $etCli = Join-Path $etDir 'easytier-cli.exe'\n\
-if (Test-Path $etCli) {{\n\
-    & $etCli service stop 2>&1 | Out-Null\n\
-    & $etCli service uninstall 2>&1 | Out-Null\n\
-    $global:LASTEXITCODE = 0\n\
-    Start-Sleep -Seconds 1\n\
-    & $etCli service install --core-path (Join-Path $etDir 'easytier-core.exe') --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
-    Start-Sleep -Seconds 1\n\
-    & $etCli service start\n\
+$etCore = Join-Path $etDir 'easytier-core.exe'\n\
+if ((-not (Test-Path $etCli)) -or (-not (Test-Path $etCore))) {{\n\
+    throw \"EasyTier binaries not found in $etDir\"\n\
 }}\n\
+Get-Service | Where-Object {{ $_.Name -match 'easytier' }} | ForEach-Object {{ Stop-Service $_.Name -Force -EA 0 }}\n\
+& $etCli service stop 2>&1 | Out-Null\n\
+& $etCli service uninstall 2>&1 | Out-Null\n\
+Get-Process -Name 'easytier-core' -EA 0 | Stop-Process -Force -EA 0\n\
+$global:LASTEXITCODE = 0\n\
+for ($w = 0; $w -lt 10; $w++) {{ if (-not (Get-Service 'easytier' -EA 0)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
+Start-Sleep -Seconds 1\n\
+& $etCli service install --core-path $etCore --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
+if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service install failed (exit $LASTEXITCODE)\" }}\n\
+Start-Sleep -Seconds 1\n\
+& $etCli service start\n\
+if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXITCODE)\" }}\n\
 \n\
 # 5. Virtual Mic (Optional)\n\
 {mic_block}\n\
@@ -621,15 +628,22 @@ New-NetFirewallRule -DisplayName 'EasyTier-UDP-11010' -Direction Inbound -Action
 New-NetFirewallRule -DisplayName 'EasyTier-TCP-11010' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 11010 -Profile Any | Out-Null\n\
 New-NetFirewallRule -DisplayName 'EasyTier-Core-In' -Direction Inbound -Action Allow -Program (Join-Path $etDir 'easytier-core.exe') -Profile Any | Out-Null\n\
 $etCli = Join-Path $etDir 'easytier-cli.exe'\n\
-if (Test-Path $etCli) {{\n\
-    & $etCli service stop 2>&1 | Out-Null\n\
-    & $etCli service uninstall 2>&1 | Out-Null\n\
-    $global:LASTEXITCODE = 0\n\
-    Start-Sleep -Seconds 1\n\
-    & $etCli service install --core-path (Join-Path $etDir 'easytier-core.exe') --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
-    Start-Sleep -Seconds 1\n\
-    & $etCli service start\n\
+$etCore = Join-Path $etDir 'easytier-core.exe'\n\
+if ((-not (Test-Path $etCli)) -or (-not (Test-Path $etCore))) {{\n\
+    throw \"EasyTier binaries not found in $etDir\"\n\
 }}\n\
+Get-Service | Where-Object {{ $_.Name -match 'easytier' }} | ForEach-Object {{ Stop-Service $_.Name -Force -EA 0 }}\n\
+& $etCli service stop 2>&1 | Out-Null\n\
+& $etCli service uninstall 2>&1 | Out-Null\n\
+Get-Process -Name 'easytier-core' -EA 0 | Stop-Process -Force -EA 0\n\
+$global:LASTEXITCODE = 0\n\
+for ($w = 0; $w -lt 10; $w++) {{ if (-not (Get-Service 'easytier' -EA 0)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
+Start-Sleep -Seconds 1\n\
+& $etCli service install --core-path $etCore --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
+if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service install failed (exit $LASTEXITCODE)\" }}\n\
+Start-Sleep -Seconds 1\n\
+& $etCli service start\n\
+if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXITCODE)\" }}\n\
 \n\
 # 5. AutoStart Task\n\
 {auto_task}\n\
@@ -692,17 +706,21 @@ New-Item -ItemType Directory -Force -Path $etDir -ErrorAction Stop | Out-Null\n\
 Copy-Item '{et_stage_esc}' (Join-Path $etDir 'config.toml') -Force -ErrorAction Stop\n\
 $etCli = Join-Path $etDir 'easytier-cli.exe'\n\
 $etCore = Join-Path $etDir 'easytier-core.exe'\n\
-if ((Test-Path $etCli) -and (Test-Path $etCore)) {{\n\
-    & $etCli service stop 2>&1 | Out-Null\n\
-    & $etCli service uninstall 2>&1 | Out-Null\n\
-    $global:LASTEXITCODE = 0\n\
-    Start-Sleep -Seconds 1\n\
-    & $etCli service install --core-path $etCore --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
-    if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service reinstall failed (exit $LASTEXITCODE)\" }}\n\
-    Start-Sleep -Seconds 1\n\
-    & $etCli service start\n\
-    if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXITCODE)\" }}\n\
+if ((-not (Test-Path $etCli)) -or (-not (Test-Path $etCore))) {{\n\
+    throw \"EasyTier binaries not found in $etDir\"\n\
 }}\n\
+Get-Service | Where-Object {{ $_.Name -match 'easytier' }} | ForEach-Object {{ Stop-Service $_.Name -Force -EA 0 }}\n\
+& $etCli service stop 2>&1 | Out-Null\n\
+& $etCli service uninstall 2>&1 | Out-Null\n\
+Get-Process -Name 'easytier-core' -EA 0 | Stop-Process -Force -EA 0\n\
+$global:LASTEXITCODE = 0\n\
+for ($w = 0; $w -lt 10; $w++) {{ if (-not (Get-Service 'easytier' -EA 0)) {{ break }}; Start-Sleep -Milliseconds 500 }}\n\
+Start-Sleep -Seconds 1\n\
+& $etCli service install --core-path $etCore --service-work-dir $etDir -- -c (Join-Path $etDir 'config.toml')\n\
+if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service reinstall failed (exit $LASTEXITCODE)\" }}\n\
+Start-Sleep -Seconds 1\n\
+& $etCli service start\n\
+if ($LASTEXITCODE -ne 0) {{ throw \"EasyTier service start failed (exit $LASTEXITCODE)\" }}\n\
 $global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_HOST_REAPPLY_OK'\n"
     )
@@ -834,6 +852,29 @@ pub fn run_elevated_powershell_and_wait(ps1_path: &Path, marker_file: &Path, mar
     Err("部署超时（请检查是否有安装程序窗口等待确认）".to_string())
 }
 
+pub fn has_easytier_binaries_in_dir(dir: &Path) -> bool {
+    dir.join("easytier-cli.exe").exists() && dir.join("easytier-core.exe").exists()
+}
+
+pub fn resolve_easytier_dir(preferred: &str) -> String {
+    let trimmed = preferred.trim();
+    if !trimmed.is_empty() && has_easytier_binaries_in_dir(Path::new(trimmed)) {
+        return trimmed.to_string();
+    }
+    if let Some(cli) = crate::network_probe::find_easytier_cli() {
+        if let Some(parent) = cli.parent() {
+            if has_easytier_binaries_in_dir(parent) {
+                return parent.to_string_lossy().to_string();
+            }
+        }
+    }
+    if trimmed.is_empty() {
+        r"C:\Tools\EasyTier".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn prepare_host_config(opts: &HostSetupOptions) -> Result<AppConfig, String> {
     let (host_priv, host_pub) = generate_wg_keypair();
     let (cli_priv, cli_pub) = generate_wg_keypair();
@@ -849,7 +890,17 @@ pub fn prepare_host_config(opts: &HostSetupOptions) -> Result<AppConfig, String>
         let p6 = fetch_direct_public_ip(true);
         if p6.is_empty() { local_v6 } else { p6 }
     };
-    let usable_v4 = if !pub_v4.is_empty() && pub_v4 == local_v4 { pub_v4 } else { String::new() };
+    let usable_v4 = if !pub_v4.is_empty() && pub_v4 == local_v4 {
+        pub_v4
+    } else if local_v4
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_ipv4() && crate::link_code::is_global_ip(ip))
+        .unwrap_or(false)
+    {
+        local_v4.clone()
+    } else {
+        String::new()
+    };
 
     let et_peers = if opts.network_mode == "direct" {
         Vec::new()
@@ -897,6 +948,7 @@ pub fn prepare_host_config(opts: &HostSetupOptions) -> Result<AppConfig, String>
     cfg.wg_pubkey = host_pub;
     cfg.peer_wg_pubkey = cli_pub;
     cfg.wg_psk = psk;
+    cfg.et_dir = resolve_easytier_dir(&cfg.et_dir);
     cfg.et_network_name = et_name;
     cfg.et_network_secret = et_secret;
     cfg.custom_et_peers = et_peers;
@@ -921,6 +973,7 @@ pub fn prepare_client_config(opts: &ClientSetupOptions) -> Result<AppConfig, Str
     cfg.peer_wg_pubkey = p.host_wg_pub;
     cfg.wg_psk = p.wg_psk;
     cfg.wg_port = p.wg_port;
+    cfg.et_dir = resolve_easytier_dir(&cfg.et_dir);
     cfg.et_network_name = p.et_name;
     cfg.et_network_secret = p.et_secret;
     cfg.custom_et_peers = if p.network_mode == "direct" {
@@ -958,7 +1011,7 @@ pub async fn run_host_setup_pipeline(
     for spec in HOST_DOWNLOADS {
         if spec.id == "apollo" && find_apollo_exe().is_some() { continue; }
         if spec.id == "wireguard" && Path::new(r"C:\Program Files\WireGuard\wg.exe").exists() { continue; }
-        if spec.id == "easytier" && crate::network_probe::find_easytier_cli().is_some() { continue; }
+        if spec.id == "easytier" && has_easytier_binaries_in_dir(Path::new(&cfg.et_dir)) { continue; }
         if spec.id == "vbcable" && !cfg.mic_enabled { continue; }
         emit(ProvisionProgress { step: 2, total, message: format!("正在获取 {}...", spec.label), done: false, error: None });
         download_with_fallback(spec, &dl_dir).await?;
@@ -1013,7 +1066,7 @@ pub async fn run_client_setup_pipeline(
     for spec in CLIENT_DOWNLOADS {
         if spec.id == "moonlight" && find_moonlight_exe().is_some() { continue; }
         if spec.id == "wireguard" && Path::new(r"C:\Program Files\WireGuard\wg.exe").exists() { continue; }
-        if spec.id == "easytier" && crate::network_probe::find_easytier_cli().is_some() { continue; }
+        if spec.id == "easytier" && has_easytier_binaries_in_dir(Path::new(&cfg.et_dir)) { continue; }
         emit(ProvisionProgress { step: 2, total, message: format!("正在获取 {}...", spec.label), done: false, error: None });
         download_with_fallback(spec, &dl_dir).await?;
     }

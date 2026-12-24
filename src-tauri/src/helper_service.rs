@@ -1619,7 +1619,7 @@ if ((Test-Path $srcExe) -and ($srcExe.ToLowerInvariant() -ne $helperExe.ToLowerI
     Copy-Item -LiteralPath $srcExe -Destination $helperExe -Force -ErrorAction Stop\n\
 }}\n\
 Copy-Item -LiteralPath '{paths_stage_esc}' -Destination $helperPaths -Force -ErrorAction Stop\n\
-if ($apolloBin -and (Test-Path -LiteralPath $apolloBin)) {{\n\
+if ((Get-Variable -Name 'apolloBin' -ErrorAction SilentlyContinue) -and $apolloBin -and (Test-Path -LiteralPath $apolloBin)) {{\n\
     $slPaths = Get-Content -LiteralPath $helperPaths -Raw -Encoding UTF8 | ConvertFrom-Json\n\
     $slPaths.apollo_exe = $apolloBin\n\
     [IO.File]::WriteAllText($helperPaths, ($slPaths | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))\n\

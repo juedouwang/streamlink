@@ -124,7 +124,14 @@ pub struct ApolloLogTracker {
     clients: u32,
     tail: Vec<u8>,
     pending: Vec<u8>,
+    started_from_zero: bool,
+    seen_version: bool,
+    seen_ready: bool,
+    seen_session_event: bool,
+    ambiguous: bool,
 }
+const MAX_INITIAL_SCAN: u64 = 4 * 1024 * 1024;
+const LOG_CHUNK_SIZE: u64 = 65536;
 impl ApolloLogTracker {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
@@ -140,26 +147,44 @@ impl ApolloLogTracker {
         self.ending = None;
         self.clients = 0;
         self.pending.clear();
-        self.tail.clear()
+        self.tail.clear();
+        self.started_from_zero = false;
+        self.seen_version = false;
+        self.seen_ready = false;
+        self.seen_session_event = false;
+        self.ambiguous = false;
     }
     fn line(&mut self, line: &str, now: u64) {
+        if self.ambiguous {
+            return;
+        }
         let text = line.trim();
-        let connected = text.ends_with("CLIENT CONNECTED");
-        let disconnected = text.ends_with("CLIENT DISCONNECTED");
-        if (text.contains("CLIENT CONNECTED") || text.contains("CLIENT DISCONNECTED"))
-            && (!connected && !disconnected
-                || text.contains("CLIENT CONNECTED") && text.contains("CLIENT DISCONNECTED"))
-        {
+        self.seen_version = self.seen_version
+            || text.contains("Info: Apollo version:")
+            || text.contains("Info: Sunshine version:");
+        self.seen_ready = self.seen_ready
+            || text.contains("Info: Configuration UI available at [")
+            || text.contains("Info: Registered Apollo mDNS service")
+            || text.contains("Info: Registered Sunshine mDNS service");
+        let Some(pos) = text.find("CLIENT ") else {
+            return;
+        };
+        let event = &text[pos..];
+        if !event.contains("CLIENT CONNECTED") && !event.contains("CLIENT DISCONNECTED") {
+            return;
+        }
+        self.seen_session_event = true;
+        if event != "CLIENT CONNECTED" && event != "CLIENT DISCONNECTED" {
+            self.ambiguous = true;
             self.state = Unknown;
             self.ending = None;
             return;
         }
-        if connected {
+        if event == "CLIENT CONNECTED" {
             self.clients = self.clients.saturating_add(1);
             self.state = Active;
             self.ending = None
-        }
-        if disconnected {
+        } else {
             self.clients = self.clients.saturating_sub(1);
             if self.clients == 0 {
                 self.ending = Some(now);
@@ -167,18 +192,31 @@ impl ApolloLogTracker {
             }
         }
     }
-    pub(crate) fn poll_process(&mut self, proc: Option<(u32, u64)>, now: u64) -> ApolloSessionState {
+    pub(crate) fn poll_process(
+        &mut self,
+        proc: Option<(u32, u64)>,
+        now: u64,
+    ) -> ApolloSessionState {
         if proc != self.process {
             self.reset();
             self.process = proc;
             self.identity = None
         }
-        if proc.is_none() || self.read(now).is_err() {
+        if proc.is_none() {
             self.reset();
             self.identity = None;
             return Unknown;
         }
-        if !self.pending.is_empty() {
+        match self.read(now) {
+            Ok(true) => {}
+            Ok(false) => return Unknown,
+            Err(_) => {
+                self.reset();
+                self.identity = None;
+                return Unknown;
+            }
+        }
+        if self.ambiguous || !self.pending.is_empty() {
             return Unknown;
         }
         if self.state == Ending
@@ -187,6 +225,15 @@ impl ApolloLogTracker {
                 .is_some_and(|t| now.saturating_sub(t) >= POST_DISCONNECT_QUIET_MS)
         {
             self.state = Idle
+        }
+        if self.state == Unknown
+            && self.started_from_zero
+            && self.seen_version
+            && self.seen_ready
+            && !self.seen_session_event
+            && self.clients == 0
+        {
+            self.state = Idle;
         }
         self.state
     }
@@ -212,7 +259,8 @@ impl ApolloLogTracker {
         }
         Active
     }
-    fn read(&mut self, now: u64) -> std::io::Result<()> {
+    // Only publish the session state after catching up to this snapshot's EOF.
+    fn read(&mut self, now: u64) -> std::io::Result<bool> {
         use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
         // GetFileInformationByHandle is outside the selected windows-sys feature set.
         #[link(name = "kernel32")]
@@ -234,48 +282,56 @@ impl ApolloLogTracker {
             file.read_exact(&mut check)?;
             changed = check != self.tail;
         }
+        if self
+            .process
+            .is_some_and(|(_, born)| meta.last_write_time() < born)
+        {
+            self.reset();
+            self.identity = None;
+            return Ok(false);
+        }
         if changed {
             self.reset();
             self.identity = Some(id);
-            self.offset = len.saturating_sub(65536);
-            if self
-                .process
-                .is_some_and(|(_, born)| meta.last_write_time() < born)
-            {
-                self.offset = len;
-                return Ok(());
-            }
+            self.offset = len.saturating_sub(MAX_INITIAL_SCAN);
+            self.started_from_zero = self.offset == 0;
         }
+        let mut skip = changed && self.offset > 0;
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut chunk = vec![0; (len - self.offset).min(65536) as usize];
-        file.read_exact(&mut chunk)?;
-        let skip = changed && self.offset > 0;
-        self.offset += chunk.len() as u64;
-        self.tail.extend_from_slice(&chunk);
-        self.tail.drain(..self.tail.len().saturating_sub(64));
-        self.pending.extend(chunk);
-        let data = std::mem::take(&mut self.pending);
-        for (i, part) in data.split_inclusive(|c| *c == b'\n').enumerate() {
-            if !part.ends_with(b"\n") {
-                if part.len() > 65536 {
-                    return Err(std::io::ErrorKind::InvalidData.into());
+        let mut data = std::mem::take(&mut self.pending);
+        let end = len.min(self.offset.saturating_add(MAX_INITIAL_SCAN));
+        while self.offset < end {
+            let amount = (end - self.offset).min(LOG_CHUNK_SIZE) as usize;
+            let start = data.len();
+            data.resize(start + amount, 0);
+            let chunk = &mut data[start..];
+            file.read_exact(chunk)?;
+            self.offset += chunk.len() as u64;
+            self.tail
+                .extend_from_slice(&chunk[amount.saturating_sub(64)..]);
+            self.tail.drain(..self.tail.len().saturating_sub(64));
+            let mut consumed = 0;
+            for part in data.split_inclusive(|c| *c == b'\n') {
+                if !part.ends_with(b"\n") {
+                    if part.len() > LOG_CHUNK_SIZE as usize {
+                        return Err(std::io::ErrorKind::InvalidData.into());
+                    }
+                    break;
                 }
-                self.pending = part.to_vec();
-                break;
+                consumed += part.len();
+                if skip {
+                    skip = false;
+                    continue;
+                }
+                self.line(
+                    std::str::from_utf8(part).map_err(|_| std::io::ErrorKind::InvalidData)?,
+                    now,
+                )
             }
-            if skip && i == 0 {
-                continue;
-            }
-            self.line(
-                std::str::from_utf8(part).map_err(|_| std::io::ErrorKind::InvalidData)?,
-                now,
-            )
+            data.drain(..consumed);
         }
-        if self.offset < len {
-            self.state = Unknown;
-            self.ending = None
-        }
-        Ok(())
+        self.pending = data;
+        Ok(self.offset == len)
     }
 }
 
@@ -627,6 +683,8 @@ mod tests {
     use super::*;
     use std::io::Write;
     const PROC: Option<(u32, u64)> = Some((42, 1));
+    const BOOT: &[u8] = b"[0]: Info: Apollo version: 0.4.6 commit: abc\r\n\
+        [1]: Info: Configuration UI available at [https://localhost:47990]\r\n";
     struct Log(PathBuf);
     impl Log {
         fn new() -> Self {
@@ -709,13 +767,83 @@ mod tests {
         assert_eq!(t.poll_process(PROC, 6000), Unknown)
     }
     #[test]
+    fn cold_boot_requires_fresh_complete_evidence() {
+        let f = Log::new();
+        let mut t = ApolloLogTracker::new(&f.0);
+        f.append(b"short\nunrelated line\n");
+        assert_eq!(t.poll_process(PROC, 0), Unknown);
+        f.append(b"Info: Sunshine version: 1\n");
+        assert_eq!(t.poll_process(PROC, 1), Unknown);
+        f.append(b"Info: Registered Sunshine mDNS service\nCLIENT CON");
+        assert_eq!(t.poll_process(PROC, 2), Unknown);
+        f.append(b"NECTED\n");
+        assert_eq!(t.poll_process(PROC, 3), Active);
+        std::fs::write(&f.0, BOOT).unwrap();
+        let stale = Some((42, u64::MAX));
+        assert_eq!(t.poll_process(stale, 4), Unknown);
+        assert_eq!(t.poll_process(stale, 5), Unknown);
+        assert_eq!(t.poll_process(PROC, 6), Idle);
+        assert_eq!(t.with_video(Idle, Some(6), 7), Active);
+    }
+    #[test]
+    fn cold_boot_session_lifecycle() {
+        let f = Log::new();
+        f.append(BOOT);
+        let mut t = ApolloLogTracker::new(&f.0);
+        assert_eq!(t.poll_process(PROC, 0), Idle);
+        f.append(b"CLIENT CONNECTED\n");
+        assert_eq!(t.poll_process(PROC, 1), Active);
+        f.append(b"CLIENT DISCONNECTED\n");
+        assert_eq!(t.poll_process(PROC, 2), Ending);
+        assert_eq!(t.poll_process(PROC, 2 + POST_DISCONNECT_QUIET_MS), Idle);
+    }
+    #[test]
+    fn ambiguous_session_prevents_idle_until_reset() {
+        let f = Log::new();
+        f.append(BOOT);
+        f.append(b"CLIENT CONNECTED ???\nCLIENT DISCONNECTED\n");
+        let mut t = ApolloLogTracker::new(&f.0);
+        assert_eq!(t.poll_process(PROC, 0), Unknown);
+        f.append(BOOT);
+        assert_eq!(t.poll_process(PROC, POST_DISCONNECT_QUIET_MS), Unknown);
+        std::fs::write(&f.0, BOOT).unwrap();
+        assert_eq!(t.poll_process(PROC, POST_DISCONNECT_QUIET_MS + 1), Idle);
+    }
+    #[test]
+    fn first_poll_recovers_session_before_encoder_logs() {
+        let f = Log::new();
+        f.append(BOOT);
+        f.append(b"CLIENT CONNECTED\n");
+        let encoder = b"Info: encoder running\n".repeat(1024);
+        for _ in 0..4 {
+            f.append(&encoder);
+        }
+        let mut t = ApolloLogTracker::new(&f.0);
+        assert_eq!(t.poll_process(PROC, 1), Active);
+        assert_eq!(t.offset, f.0.metadata().unwrap().len());
+        for _ in 0..4 {
+            f.append(&encoder);
+        }
+        f.append(b"CLIENT DISCONNECTED\n");
+        assert_eq!(t.poll_process(PROC, 2), Ending);
+        assert_eq!(ApolloLogTracker::new(&f.0).poll_process(PROC, 3), Ending);
+    }
+    #[test]
     fn bounded_initial_tail() {
         let f = Log::new();
         f.append(b"CLIENT CONNECTED\n");
-        f.append(&vec![b'\n'; 100000]);
+        let mut block = vec![b'x'; LOG_CHUNK_SIZE as usize];
+        *block.last_mut().unwrap() = b'\n';
+        for _ in 0..MAX_INITIAL_SCAN / LOG_CHUNK_SIZE {
+            f.append(&block);
+        }
+        f.append(BOOT);
         let mut t = ApolloLogTracker::new(&f.0);
         assert_eq!(t.poll_process(PROC, 1), Unknown);
-        assert_eq!(t.offset, 100017);
+        assert!(t.seen_version && t.seen_ready && !t.started_from_zero);
+        assert_eq!(t.offset, f.0.metadata().unwrap().len());
+        f.append(b"CLIENT CONNECTED\n");
+        assert_eq!(t.poll_process(PROC, 2), Active);
     }
     #[test]
     fn buckets_and_loss() {

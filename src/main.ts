@@ -696,7 +696,7 @@ function renderConsole(): string {
     : p.local_ipv4 || "-";
 
   const helper = p.helper_needs_upgrade ? "需要升级" : p.helper_compatible
-    ? `v${p.helper_version || "1.1.7"} · 兼容` : "未就绪";
+    ? `v${p.helper_version || "1.1.9"} · 兼容` : "未就绪";
   const gate = rt.apollo_gate_126 ? {
     allowed: "允许", blocked_new_126: "限制新连接", direct_blocked_126: "纯直连限制", degraded: "降级"
   }[rt.apollo_gate_126] : "待确认";

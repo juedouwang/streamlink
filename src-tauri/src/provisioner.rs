@@ -797,6 +797,7 @@ pub fn run_elevated_powershell_and_wait(ps1_path: &Path, marker_file: &Path, mar
 
     if crate::win32_media::is_admin() {
         let out = Command::new("powershell.exe")
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&wrapper_path)
             .creation_flags(CREATE_NO_WINDOW)

@@ -1314,9 +1314,10 @@ $helperPaths = 'C:\\ProgramData\\StreamLink\\helper_paths.json'\n\
 $helperRuntime = 'C:\\ProgramData\\StreamLink\\ipc\\runtime.json'\n\
 $helperBootLog = 'C:\\ProgramData\\StreamLink\\helper_boot.log'\n\
 function Set-SlDirAcl([string]$Path, [hashtable]$Rules) {{\n\
-    $acl = Get-Acl -LiteralPath $Path\n\
+    $acl = [System.IO.Directory]::GetAccessControl($Path)\n\
     $acl.SetAccessRuleProtection($true, $false)\n\
-    foreach ($r in @($acl.Access)) {{ $acl.PurgeAccessRules($r.IdentityReference) }}\n\
+    $sidType = [System.Security.Principal.SecurityIdentifier]\n\
+    foreach ($r in @($acl.GetAccessRules($true, $false, $sidType))) {{ $acl.PurgeAccessRules($r.IdentityReference) }}\n\
     $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'\n\
     $prop = [System.Security.AccessControl.PropagationFlags]::None\n\
     $allow = [System.Security.AccessControl.AccessControlType]::Allow\n\
@@ -1326,7 +1327,7 @@ function Set-SlDirAcl([string]$Path, [hashtable]$Rules) {{\n\
         $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $inh, $prop, $allow)\n\
         $acl.AddAccessRule($rule)\n\
     }}\n\
-    Set-Acl -LiteralPath $Path -AclObject $acl\n\
+    [System.IO.Directory]::SetAccessControl($Path, $acl)\n\
 }}\n\
 if (Get-Service 'StreamLinkHelper' -EA 0) {{\n\
     Stop-Service -Name 'StreamLinkHelper' -Force -EA 0\n\
@@ -1347,10 +1348,11 @@ if ((Test-Path $srcExe) -and ($srcExe.ToLowerInvariant() -ne $helperExe.ToLowerI
 Copy-Item -LiteralPath '{paths_stage_esc}' -Destination $helperPaths -Force -ErrorAction Stop\n\
 foreach ($f in @($helperExe, $helperPaths)) {{\n\
     if (Test-Path -LiteralPath $f) {{\n\
-        $facl = Get-Acl -LiteralPath $f\n\
+        $facl = [System.IO.File]::GetAccessControl($f)\n\
         $facl.SetAccessRuleProtection($false, $false)\n\
-        foreach ($r in @($facl.Access | Where-Object {{ -not $_.IsInherited }})) {{ [void]$facl.RemoveAccessRule($r) }}\n\
-        Set-Acl -LiteralPath $f -AclObject $facl\n\
+        $sidType = [System.Security.Principal.SecurityIdentifier]\n\
+        foreach ($r in @($facl.GetAccessRules($true, $false, $sidType))) {{ $facl.PurgeAccessRules($r.IdentityReference) }}\n\
+        [System.IO.File]::SetAccessControl($f, $facl)\n\
     }}\n\
 }}\n\
 Remove-Item -LiteralPath $helperRuntime -Force -EA 0\n\

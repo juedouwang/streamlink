@@ -413,16 +413,7 @@ New-NetFirewallRule -DisplayName 'StreamSync-Mic-UDP-{}' -Direction Inbound -Act
         String::new()
     };
 
-    // Dual-NAT all_scenario allows fallback over 126 ONLY if user picks all_scenario; lock-127 blocks 126 in direct mode.
-    let apollo_fw_block = if cfg.network_mode == "direct" {
-        "Get-NetFirewallRule -Direction Inbound -EA 0 | Where-Object { $_.DisplayName -match 'Apollo|Sunshine' -and $_.DisplayName -ne 'Apollo-Block-126' } | ForEach-Object { Set-NetFirewallRule -Name $_.Name -RemoteAddress @('10.126.127.0/24') -Action Allow -Enabled True -EA 0 }\n\
-Remove-NetFirewallRule -DisplayName 'Apollo-Block-126' -EA 0\n\
-if ($apolloBin) { New-NetFirewallRule -DisplayName 'Apollo-Block-126' -Direction Inbound -Action Block -Program $apolloBin -RemoteAddress @('10.126.126.0/24') -Profile Any | Out-Null }\n".to_string()
-    } else {
-        "Remove-NetFirewallRule -DisplayName 'Apollo-Block-126' -EA 0\n\
-Get-NetFirewallRule -Direction Inbound -EA 0 | Where-Object { $_.DisplayName -match 'Apollo|Sunshine' } | ForEach-Object { Set-NetFirewallRule -Name $_.Name -RemoteAddress @('10.126.127.0/24','10.126.126.0/24') -Action Allow -Enabled True -EA 0 }\n\
-if ($apolloBin) { Remove-NetFirewallRule -DisplayName 'Apollo-StreamLink-VLAN' -EA 0; New-NetFirewallRule -DisplayName 'Apollo-StreamLink-VLAN' -Direction Inbound -Action Allow -Program $apolloBin -RemoteAddress @('10.126.127.0/24','10.126.126.0/24') -Profile Any | Out-Null }\n".to_string()
-    };
+    let apollo_fw_block = stream_firewall_script("host", &cfg.network_mode);
 
     format!(
         "$ErrorActionPreference = 'Continue'\n\
@@ -565,6 +556,7 @@ pub fn build_client_provision_script(
         cfg.et_dir.trim()
     };
     let et_dir_esc = ps_escape_single_quoted(et_dir);
+    let client_fw = stream_firewall_script("client", &cfg.network_mode);
     let helper_paths_stage = staging_dir.join("helper_paths.json");
     let owner_sid = crate::helper_service::get_current_user_sid();
     let helper_block = crate::helper_service::build_install_helper_ps_block(
@@ -649,6 +641,7 @@ Get-CimInstance Win32_Process -EA 0 | Where-Object {{ ($_.Name -eq 'pythonw.exe'
 $global:LASTEXITCODE = 0\n\
 \n\
 # 6. Install Zero-UAC Local Helper Service\n\
+{client_fw}\n\
 {helper_block}\n\
 $global:LASTEXITCODE = 0\n\
 Write-Host 'STREAMLINK_CLIENT_PROVISION_OK'\n",
@@ -659,6 +652,7 @@ Write-Host 'STREAMLINK_CLIENT_PROVISION_OK'\n",
 /// Generate strictly ASCII PowerShell 5.1 lightweight re-apply script for refreshing Host Link Code
 /// (updates wg_v6.conf & EasyTier config.toml and restarts both Windows services without redownloading anything).
 pub fn build_host_reapply_script(staging_dir: &Path, cfg: &AppConfig) -> String {
+    let host_fw = stream_firewall_script("host", &cfg.network_mode);
     let wg_stage = staging_dir.join("wg_v6.conf");
     let et_stage = staging_dir.join("et_config.toml");
 
@@ -732,6 +726,7 @@ foreach ($oldTask in @('StreamSyncHost','StreamSyncClient')) {{\n\
 }}\n\
 Get-CimInstance Win32_Process -EA 0 | Where-Object {{ ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') -and $_.CommandLine -like '*stream_sync.py*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA 0 }}\n\
 $global:LASTEXITCODE = 0\n\
+{host_fw}\n\
 Write-Host 'STREAMLINK_HOST_REAPPLY_OK'\n"
     )
 }
@@ -1227,19 +1222,6 @@ pub async fn run_client_setup_pipeline(
     Ok(cfg)
 }
 
-pub fn launch_moonlight_desktop(target_ip: &str, direct_stream: bool) -> Result<(), String> {
-    let Some(exe) = find_moonlight_exe() else {
-        return Err("未找到 Moonlight.exe，请先完成客户端初始化".to_string());
-    };
-    let mut cmd = Command::new(exe);
-    if direct_stream {
-        cmd.args(["stream", target_ip, "Virtual Display"]);
-    }
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().map_err(|e| format!("启动 Moonlight 失败: {e}"))?;
-    Ok(())
-}
-
 pub fn open_browser_url(url: &str) -> Result<(), String> {
     Command::new("cmd")
         .args(["/c", "start", "", url])
@@ -1271,6 +1253,16 @@ pub fn reapply_host_tunnels_smart(cfg: &AppConfig, exe_path: &Path) -> Result<(u
     if crate::win32_media::is_admin() {
         let paths = crate::helper_service::HelperPaths::from_config(cfg);
         crate::helper_service::execute_reapply_host_tunnels_native(&paths, &payload)?;
+        if cfg.network_mode == "direct" {
+            let gates = crate::apollo_gate::GateManager::native();
+            gates.set_host_gate(
+                "native-reapply",
+                crate::apollo_gate::Apollo126Policy::DirectOnly,
+                1,
+                0,
+                0,
+            )?;
+        }
         let cfg_bg = cfg.clone();
         let exe_bg = exe_path.to_path_buf();
         std::thread::spawn(move || {
@@ -1407,6 +1399,27 @@ Get-Service | Where-Object {{ $_.Name -match 'apollo|sunshine' }} | ForEach-Obje
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_firewall_rules_owned_and_scoped() {
+        let host = stream_firewall_script("host", "all_scenario");
+        assert!(!host.contains("-match 'Apollo|Sunshine'"));
+        assert!(host.contains("StreamLink-Apollo-Allow-127"));
+        assert!(
+            host.contains("-IcmpType 8 -LocalAddress '10.126.127.1' -RemoteAddress '10.126.127.2'")
+        );
+        assert!(!host.contains("throw 'Apollo executable missing'"));
+        assert!(host.contains("StreamLink-Apollo-Allow-126"));
+        assert!(host.contains("$program -eq $apolloBin"));
+        assert!(host.contains("$_.Group -eq 'StreamLink'"));
+        let direct = stream_firewall_script("host", "direct");
+        assert!(direct.contains("-Name 'StreamLink-Apollo-Block-126'"));
+        let client = stream_firewall_script("client", "all_scenario");
+        assert!(client.contains("-Name 'StreamLink-WG-ICMPv4'"));
+        assert!(client.contains("-Name 'StreamLink-ET-ICMPv4'"));
+        assert!(client
+            .contains("-IcmpType 8 -LocalAddress '10.126.127.2' -RemoteAddress '10.126.127.1'"));
+    }
 
     #[test]
     fn test_clash_patcher_idempotent_and_upgrade_safe() {
@@ -1571,4 +1584,54 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+pub fn stream_firewall_script(role: &str, mode: &str) -> String {
+    let mut script = String::from(
+        r#"
+& {
+$ErrorActionPreference = 'Stop'
+function Remove-Owned([string]$name) {
+    Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.Group -eq 'StreamLink' } | Remove-NetFirewallRule
+}
+"#,
+    );
+    if matches!(role, "host" | "client") {
+        let (local, remote) = if role == "host" { (1, 2) } else { (2, 1) };
+        for (tunnel, vlan) in [("WG", 127), ("ET", 126)] {
+            let name = format!("StreamLink-{tunnel}-ICMPv4");
+            script.push_str(&format!("Remove-Owned '{name}'\nNew-NetFirewallRule -Name '{name}' -DisplayName '{name}' -Group 'StreamLink' -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -LocalAddress '10.126.{vlan}.{local}' -RemoteAddress '10.126.{vlan}.{remote}' -Profile Any | Out-Null\n"));
+        }
+    }
+    if role == "host" {
+        script.push_str(r#"
+$apolloBin = @('C:\Program Files\Apollo\sunshine.exe','C:\Program Files\Apollo\apollo.exe','C:\Program Files\Sunshine\sunshine.exe') | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if ($apolloBin) {
+foreach ($legacy in @('Apollo-Block-126','Apollo-StreamLink-VLAN')) {
+    Get-NetFirewallRule -DisplayName $legacy -Direction Inbound -ErrorAction SilentlyContinue | ForEach-Object {
+        $rule = $_
+        $program = ($rule | Get-NetFirewallApplicationFilter).Program
+        $scope = (($rule | Get-NetFirewallAddressFilter).RemoteAddress | Sort-Object) -join ','
+        $block = $legacy -eq 'Apollo-Block-126' -and $rule.Action -eq 'Block' -and $scope -eq '10.126.126.0/24'
+        $allow = $legacy -eq 'Apollo-StreamLink-VLAN' -and $rule.Action -eq 'Allow' -and $scope -eq '10.126.126.0/24,10.126.127.0/24'
+        if ($program -eq $apolloBin -and ($block -or $allow)) { $rule | Remove-NetFirewallRule }
+    }
+}
+Remove-Owned 'StreamLink-Apollo-Allow-127'
+Remove-Owned 'StreamLink-Apollo-Allow-126'
+Remove-Owned 'StreamLink-Apollo-Block-126'
+"#);
+        for (vlan, action) in [
+            (127, "Allow"),
+            (126, if mode == "direct" { "Block" } else { "Allow" }),
+        ] {
+            let name = format!("StreamLink-Apollo-{action}-{vlan}");
+            script.push_str(&format!("New-NetFirewallRule -Name '{name}' -DisplayName '{name}' -Group 'StreamLink' -Direction Inbound -Action {action} -Program $apolloBin -LocalAddress '10.126.{vlan}.1' -RemoteAddress '10.126.{vlan}.0/24' -Profile Any | Out-Null\n"));
+        }
+    }
+    if role == "host" {
+        script.push_str("}\n");
+    }
+    script.push_str("}\n");
+    script
 }

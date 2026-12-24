@@ -167,7 +167,7 @@ impl ApolloLogTracker {
             }
         }
     }
-    fn poll_process(&mut self, proc: Option<(u32, u64)>, now: u64) -> ApolloSessionState {
+    pub(crate) fn poll_process(&mut self, proc: Option<(u32, u64)>, now: u64) -> ApolloSessionState {
         if proc != self.process {
             self.reset();
             self.process = proc;

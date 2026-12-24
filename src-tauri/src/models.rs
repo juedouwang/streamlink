@@ -168,6 +168,10 @@ pub struct InstalledApps {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct EnvProbeReport {
+    #[serde(default)]
+    pub helper_compatible: bool,
+    #[serde(default)]
+    pub helper_needs_upgrade: bool,
     pub is_admin: bool,
     pub helper_ready: bool,
     pub helper_version: String,
@@ -201,6 +205,34 @@ pub struct RefreshLinkCodeResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RuntimeTelemetry {
+    #[serde(default)]
+    pub apollo_session: String,
+    #[serde(default)]
+    pub apollo_stream_path: String,
+    #[serde(default)]
+    pub apollo_gate_126: String,
+    #[serde(default)]
+    pub apollo_gate_verified: bool,
+    #[serde(default)]
+    pub apollo_pending_target: String,
+    #[serde(default)]
+    pub apollo_video_127_bps: Option<u64>,
+    #[serde(default)]
+    pub apollo_video_126_bps: Option<u64>,
+    #[serde(default)]
+    pub client_127_ok: Option<bool>,
+    #[serde(default)]
+    pub client_127_rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub client_health_age_ms: Option<u64>,
+    #[serde(default)]
+    pub manual_override_126_remaining_ms: Option<u64>,
+    #[serde(default)]
+    pub path_error: String,
+    #[serde(default)]
+    pub last_gate_reason: String,
+    #[serde(default)]
+    pub peer_gate_capable: bool,
     pub mode: String,
     pub carrier_state: String, // "ipv6_direct" | "ipv4_fallback" | "public_relay" | "idle" | "external"
     pub rtt_127_ms: Option<u32>,
@@ -333,4 +365,11 @@ mod tests {
         let custom = migrate_et_peers(vec!["tcp://custom.example:11010".to_string()]);
         assert_eq!(custom, vec!["tcp://custom.example:11010".to_string()]);
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchDesktopResult {
+    pub mode: String,
+    pub target_ip: String,
+    pub message: String,
 }

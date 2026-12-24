@@ -407,22 +407,6 @@ impl AdaptiveVoiceGate {
     }
 }
 
-pub fn check_apollo_stream_active(log_path: &str) -> bool {
-    let Ok(bytes) = std::fs::read(log_path) else {
-        return false;
-    };
-    let start = bytes.len().saturating_sub(65536);
-    let tail = String::from_utf8_lossy(&bytes[start..]);
-    let idx_conn = tail.rfind("CLIENT CONNECTED");
-    let idx_disc = tail.rfind("CLIENT DISCONNECTED");
-    match (idx_conn, idx_disc) {
-        (None, None) => false,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (Some(c), Some(d)) => c > d,
-    }
-}
-
 fn pcm16_wave_format() -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,

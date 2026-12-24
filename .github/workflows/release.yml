@@ -46,10 +46,26 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Install frontend dependencies & build dist
+      - name: Check frontend, lockfile, Rust and Tauri versions
+        shell: pwsh
         run: |
-          npm ci
-          npm run build
+          $package = Get-Content -Raw package.json | ConvertFrom-Json
+          $lock = Get-Content -Raw package-lock.json | ConvertFrom-Json -AsHashtable
+          $tauri = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          $metadata = cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps --locked | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $rust = ($metadata.packages | Where-Object name -eq 'streamlink').version
+          foreach ($version in @($lock.version, $lock.packages[''].version, $rust, $tauri.version)) {
+            if (!$version -or $version -cne $package.version) {
+              throw "Version mismatch: expected $($package.version), found '$version'"
+            }
+          }
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build embedded UI
+        run: npm run build
 
       - name: Verify signaling worker bridge self-test
         run: node tests/e2e_signaling_server.mjs --self-test
@@ -65,7 +81,8 @@ jobs:
       - name: Package standalone StreamLink.exe
         run: Copy-Item "src-tauri\target\release\streamlink.exe" "StreamLink.exe" -Force
 
-      - name: Run Windows E2E connectivity suite (self-test, signaling, EasyTier, WireGuard)
+      - name: Run disposable Windows E2E (StreamLink.exe --self-test, signaling, tunnels, Helper)
+        shell: powershell
         run: .\tests\e2e_windows_connectivity.ps1 -ExePath .\StreamLink.exe
 
       - name: Upload artifact

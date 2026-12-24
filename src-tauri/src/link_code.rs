@@ -132,6 +132,9 @@ pub fn decode_link_code(raw: &str) -> Result<LinkCodePayload, String> {
         .map_err(|e| format!("连接码解压失败: {e}"))?;
     let payload: LinkCodePayload =
         serde_json::from_slice(&json_bytes).map_err(|e| format!("连接码内容损坏: {e}"))?;
+    if !matches!(payload.network_mode.as_str(), "all_scenario" | "direct") {
+        return Err("Invalid network_mode".into());
+    }
     if payload.v != 1 {
         return Err(format!("不支持的连接码版本: {}", payload.v));
     }
@@ -403,6 +406,13 @@ mod tests {
             et_peers: vec![DEFAULT_PUBLIC_ET_PEERS[0].to_string()],
             signaling_url: String::new(),
         }
+    }
+
+    #[test]
+    fn test_invalid_network_mode() {
+        let mut payload = sample_payload();
+        payload.network_mode = "unsupported".into();
+        assert!(decode_link_code(&encode_link_code(&payload).unwrap()).is_err());
     }
 
     #[test]

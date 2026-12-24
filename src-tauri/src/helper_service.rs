@@ -1,3 +1,5 @@
+use crate::apollo_gate::{Apollo126Policy, GateManager, StreamTarget};
+use crate::apollo_monitor::ApolloFlowMonitor;
 use crate::link_code::{
     format_endpoint, generate_hex_secret, persist_wg_conf_endpoint, render_easytier_conf,
     render_wg_host_conf,
@@ -34,6 +36,9 @@ pub struct HelperPaths {
     pub wg_interface: String,
     pub et_dir: String,
     pub apollo_conf_path: String,
+    pub role: String,
+    pub network_mode: String,
+    pub apollo_exe: String,
 }
 
 impl Default for HelperPaths {
@@ -43,6 +48,11 @@ impl Default for HelperPaths {
             wg_interface: "wg_v6".to_string(),
             et_dir: r"C:\Tools\EasyTier".to_string(),
             apollo_conf_path: r"C:\Program Files\Apollo\config\sunshine.conf".to_string(),
+            role: String::new(),
+            network_mode: "all_scenario".into(),
+            apollo_exe: crate::network_probe::find_apollo_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         }
     }
 }
@@ -69,13 +79,30 @@ impl HelperPaths {
             wg_interface,
             et_dir,
             apollo_conf_path: r"C:\Program Files\Apollo\config\sunshine.conf".to_string(),
+            role: cfg.mode.clone(),
+            network_mode: cfg.network_mode.clone(),
+            apollo_exe: crate::network_probe::find_apollo_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         }
     }
 
     pub fn matches_config(&self, cfg: &AppConfig) -> bool {
         let desired = Self::from_config(cfg);
-        self.wg_interface.eq_ignore_ascii_case(&desired.wg_interface)
-            && self.wg_conf_path.eq_ignore_ascii_case(&desired.wg_conf_path)
+        matches!(desired.role.as_str(), "host" | "client")
+            && matches!(desired.network_mode.as_str(), "all_scenario" | "direct")
+            && self.role == desired.role
+            && self.network_mode == desired.network_mode
+            && self.apollo_exe.eq_ignore_ascii_case(&desired.apollo_exe)
+            && self
+                .apollo_conf_path
+                .eq_ignore_ascii_case(&desired.apollo_conf_path)
+            && self
+                .wg_interface
+                .eq_ignore_ascii_case(&desired.wg_interface)
+            && self
+                .wg_conf_path
+                .eq_ignore_ascii_case(&desired.wg_conf_path)
             && self.et_dir.eq_ignore_ascii_case(&desired.et_dir)
     }
 }
@@ -121,6 +148,23 @@ impl ReapplyTunnelsPayload {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum HelperAction {
     Ping,
+    SetApollo126Gate {
+        owner_id: String,
+        policy: Apollo126Policy,
+        epoch: u64,
+        lease_ms: u32,
+    },
+    GetApollo126Gate,
+    EnsureStreamFirewall,
+    GetApolloFlowStats,
+    SetMoonlightLaunchGuard {
+        target: StreamTarget,
+        launch_id: u64,
+        lease_ms: u32,
+    },
+    ClearMoonlightLaunchGuard {
+        launch_id: u64,
+    },
     ReapplyHostTunnels {
         payload: ReapplyTunnelsPayload,
     },
@@ -629,6 +673,25 @@ fn retire_legacy_streamsync_native() {
     }
 }
 
+fn ensure_stream_firewall(paths: &HelperPaths) -> Result<(), String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().unwrap();
+    if !matches!(paths.role.as_str(), "host" | "client") {
+        return Err("invalid role".into());
+    }
+    let script = crate::provisioner::stream_firewall_script(&paths.role, &paths.network_mode);
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
 pub fn execute_reapply_host_tunnels_native(
     paths: &HelperPaths,
     payload: &ReapplyTunnelsPayload,
@@ -676,6 +739,7 @@ pub fn execute_reapply_host_tunnels_native(
 
     let wg_note = wg_res?;
     let et_note = et_res?;
+    ensure_stream_firewall(paths)?;
     Ok(format!("{wg_note}, {et_note}"))
 }
 
@@ -881,9 +945,133 @@ fn load_helper_paths(paths_file: &Path) -> HelperPaths {
         .unwrap_or_default()
 }
 
-fn dispatch_helper_action(paths: &HelperPaths, action: HelperAction) -> HelperResponse {
+fn lease_clock() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn reconcile_gate(
+    paths: &HelperPaths,
+    gates: &GateManager,
+) -> Result<crate::apollo_gate::GateStatus, String> {
+    if paths.role != "host" {
+        return Err("host role required".into());
+    }
+    let status = gates.get_host_gate(lease_clock());
+    if status.verified
+        && (paths.network_mode == "direct") == (status.desired == Apollo126Policy::DirectOnly)
+    {
+        Ok(status)
+    } else {
+        Err(status
+            .error
+            .unwrap_or_else(|| "Gate reconciliation awaits controller renewal".into()))
+    }
+}
+
+fn dispatch_helper_action(
+    paths: &HelperPaths,
+    gates: &GateManager,
+    monitor: &ApolloFlowMonitor,
+    action: HelperAction,
+) -> HelperResponse {
     let t0 = Instant::now();
+    let now = lease_clock();
+    let gate_result = match &action {
+        HelperAction::SetApollo126Gate {
+            owner_id,
+            policy,
+            epoch,
+            lease_ms,
+        } => Some(
+            if paths.role != "host"
+                || (paths.network_mode == "direct") != (*policy == Apollo126Policy::DirectOnly)
+            {
+                Err("host role or policy mismatch".into())
+            } else {
+                gates
+                    .set_host_gate(owner_id, *policy, *epoch, *lease_ms, now)
+                    .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+            },
+        ),
+        HelperAction::GetApollo126Gate => Some(if paths.role != "host" {
+            Err("host role required".into())
+        } else {
+            Ok(serde_json::to_value(gates.get_host_gate(now)).unwrap())
+        }),
+        HelperAction::GetApolloFlowStats => Some(if paths.role != "host" {
+            Err("host role required".into())
+        } else {
+            Ok(serde_json::to_value(monitor.snapshot()).unwrap())
+        }),
+        HelperAction::SetMoonlightLaunchGuard {
+            target,
+            launch_id,
+            lease_ms,
+        } => Some(if paths.role != "client" {
+            Err("client role required".into())
+        } else {
+            gates
+                .set_client_launch_guard(*target, *launch_id, *lease_ms, now)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }),
+        HelperAction::ClearMoonlightLaunchGuard { launch_id } => Some(if paths.role != "client" {
+            Err("client role required".into())
+        } else {
+            gates
+                .clear_client_launch_guard(*launch_id)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }),
+        HelperAction::EnsureStreamFirewall => Some(ensure_stream_firewall(paths).and_then(|_| {
+            if paths.role == "host" {
+                let missing = crate::network_probe::find_apollo_exe().is_none();
+                // ICMP can be reconciled even when a block cannot be verified.
+                let status = if missing {
+                    gates.get_host_gate(lease_clock())
+                } else {
+                    reconcile_gate(paths, gates)?
+                };
+                let mut data = serde_json::to_value(status).map_err(|e| e.to_string())?;
+                data["apollo_rules_skipped"] = serde_json::json!(missing);
+                data["note"] =
+                    serde_json::json!(if missing {
+                        "Apollo not installed. ICMP reconciled, program rules skipped."
+                    } else {
+                        "Apollo and ICMP rules reconciled"
+                    });
+                Ok(data)
+            } else {
+                Ok(serde_json::json!({"reconciled":true,"apollo_rules_skipped":false}))
+            }
+        })),
+        _ => None,
+    };
+    if let Some(result) = gate_result {
+        return HelperResponse {
+            ok: result.is_ok(),
+            message: result.as_ref().err().cloned().unwrap_or_default(),
+            version: HELPER_VERSION.into(),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            data: result.ok().or_else(|| {
+                if let HelperAction::SetApollo126Gate { policy, epoch, .. } = action {
+                    if paths.role == "host" {
+                        let status = gates.get_host_gate(lease_clock());
+                        if !status.verified && status.epoch == epoch && status.desired == policy {
+                            return serde_json::to_value(status).ok();
+                        }
+                    }
+                }
+                None
+            }),
+        };
+    }
     match action {
+        HelperAction::SetApollo126Gate { .. }
+        | HelperAction::GetApollo126Gate
+        | HelperAction::GetApolloFlowStats
+        | HelperAction::SetMoonlightLaunchGuard { .. }
+        | HelperAction::ClearMoonlightLaunchGuard { .. }
+        | HelperAction::EnsureStreamFirewall => unreachable!(),
         HelperAction::Ping => HelperResponse {
             ok: true,
             message: "pong".to_string(),
@@ -892,7 +1080,14 @@ fn dispatch_helper_action(paths: &HelperPaths, action: HelperAction) -> HelperRe
             data: serde_json::to_value(paths).ok(),
         },
         HelperAction::ReapplyHostTunnels { payload } => {
-            match execute_reapply_host_tunnels_native(paths, &payload) {
+            match (|| {
+                if paths.role != "host" {
+                    return Err("host role required".into());
+                }
+                let result = execute_reapply_host_tunnels_native(paths, &payload)?;
+                reconcile_gate(paths, gates)?;
+                Ok(result)
+            })() {
                 Ok(detail) => HelperResponse {
                     ok: true,
                     message: detail,
@@ -1009,7 +1204,13 @@ fn dispatch_helper_action(paths: &HelperPaths, action: HelperAction) -> HelperRe
     }
 }
 
-fn handle_ipc_connection(mut stream: TcpStream, expected_token: String, paths_file: PathBuf) {
+fn handle_ipc_connection(
+    mut stream: TcpStream,
+    expected_token: String,
+    paths_file: PathBuf,
+    gates: Arc<GateManager>,
+    monitor: Arc<ApolloFlowMonitor>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
@@ -1027,7 +1228,7 @@ fn handle_ipc_connection(mut stream: TcpStream, expected_token: String, paths_fi
                     }
                 } else {
                     let paths = load_helper_paths(&paths_file);
-                    dispatch_helper_action(&paths, req.action)
+                    dispatch_helper_action(&paths, &gates, &monitor, req.action)
                 }
             }
             Err(e) => HelperResponse {
@@ -1082,6 +1283,33 @@ pub fn run_ipc_server(
     std::fs::write(runtime_file, &info_bytes)
         .map_err(|e| format!("写入 Helper runtime.json 失败: {e}"))?;
 
+    #[cfg(test)]
+    let gates = Arc::new(GateManager::new(Arc::new(
+        crate::apollo_gate::FakeGateBackend::default(),
+    )));
+    #[cfg(not(test))]
+    let gates = Arc::new(GateManager::native());
+    let monitor = Arc::new(ApolloFlowMonitor::new());
+    let paths = load_helper_paths(paths_file);
+    if paths.role == "host" {
+        let policy = if paths.network_mode == "direct" {
+            Apollo126Policy::DirectOnly
+        } else {
+            Apollo126Policy::AllowFallback
+        };
+        if let Err(e) = gates.set_host_gate("helper-boot", policy, 1, 0, lease_clock()) {
+            eprintln!("Helper startup gate reconciliation failed: {e}");
+        }
+    }
+    let watchdog_gates = gates.clone();
+    let watchdog_stop = stop_flag.clone();
+    let watchdog = std::thread::spawn(move || {
+        while !watchdog_stop.load(Ordering::Relaxed) {
+            watchdog_gates.tick_leases(lease_clock());
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let mut workers = Vec::new();
     on_ready();
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -1092,7 +1320,12 @@ pub fn run_ipc_server(
                 }
                 let tok = token.clone();
                 let pf = paths_file.to_path_buf();
-                std::thread::spawn(move || handle_ipc_connection(stream, tok, pf));
+                let gm = gates.clone();
+                let fm = monitor.clone();
+                workers.push(std::thread::spawn(move || {
+                    handle_ipc_connection(stream, tok, pf, gm, fm)
+                }));
+                workers.retain(|w| !w.is_finished());
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1103,8 +1336,12 @@ pub fn run_ipc_server(
         }
     }
 
+    for worker in workers {
+        let _ = worker.join();
+    }
+    let _ = watchdog.join();
     let _ = std::fs::remove_file(runtime_file);
-    Ok(())
+    gates.shutdown_cleanup()
 }
 
 // ============================================================
@@ -1318,10 +1555,7 @@ pub fn probe_helper_status() -> Option<(String, HelperPaths)> {
     if !resp.ok {
         return None;
     }
-    let paths = resp
-        .data
-        .and_then(|v| serde_json::from_value::<HelperPaths>(v).ok())
-        .unwrap_or_default();
+    let paths = serde_json::from_value::<HelperPaths>(resp.data?).ok()?;
     Some((resp.version, paths))
 }
 
@@ -1341,8 +1575,8 @@ pub fn build_install_helper_ps_block(
     let src_esc = ps_escape_path(src_exe);
     let paths_stage_esc = ps_escape_path(staged_paths_json);
     let ipc_owner_sid = match owner_sid {
-        Some(sid) if validate_user_sid(sid) => sid,
-        _ => "S-1-5-32-545",
+        Some(sid) if validate_user_sid(sid) && sid != "S-1-5-32-545" => sid,
+        _ => "S-1-5-32-544",
     };
     format!(
         "# StreamLink Local Helper Service (zero-UAC background helper)\n\
@@ -1385,6 +1619,11 @@ if ((Test-Path $srcExe) -and ($srcExe.ToLowerInvariant() -ne $helperExe.ToLowerI
     Copy-Item -LiteralPath $srcExe -Destination $helperExe -Force -ErrorAction Stop\n\
 }}\n\
 Copy-Item -LiteralPath '{paths_stage_esc}' -Destination $helperPaths -Force -ErrorAction Stop\n\
+if ($apolloBin -and (Test-Path -LiteralPath $apolloBin)) {{\n\
+    $slPaths = Get-Content -LiteralPath $helperPaths -Raw -Encoding UTF8 | ConvertFrom-Json\n\
+    $slPaths.apollo_exe = $apolloBin\n\
+    [IO.File]::WriteAllText($helperPaths, ($slPaths | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))\n\
+}}\n\
 foreach ($f in @($helperExe, $helperPaths)) {{\n\
     if (Test-Path -LiteralPath $f) {{\n\
         $facl = [System.IO.File]::GetAccessControl($f)\n\
@@ -1433,7 +1672,7 @@ pub fn stage_helper_paths_json(stage_dir: &Path, cfg: &AppConfig) -> Result<Path
 pub fn install_or_upgrade_helper_elevated(cfg: &AppConfig, exe_path: &Path) -> Result<(), String> {
     let stage_dir = streamlink_data_dir().join("staging");
     let staged_paths = stage_helper_paths_json(&stage_dir, cfg)?;
-    let owner_sid = get_current_user_sid();
+    let owner_sid = Some(get_current_user_sid().ok_or("Cannot resolve Helper IPC owner SID")?);
     let block = build_install_helper_ps_block(exe_path, &staged_paths, owner_sid.as_deref());
     let ps1_path = stage_dir.join("install_helper.ps1");
     let marker = stage_dir.join("install_helper.done");
@@ -1534,6 +1773,8 @@ mod tests {
             wg_interface: "wg_v6".to_string(),
             et_dir: r"C:\Users\Demo\Tools\EasyTier".to_string(),
             apollo_conf_path: r"C:\Program Files\Apollo\config\sunshine.conf".to_string(),
+            role: "host".into(),
+            ..HelperPaths::default()
         };
         std::fs::write(&paths_file, serde_json::to_vec(&sample_paths).unwrap()).unwrap();
 
@@ -1577,6 +1818,34 @@ mod tests {
         assert!(!bad_resp.ok);
         assert_eq!(bad_resp.message, "unauthorized");
 
+        let call = |action| call_helper_at(&runtime_file, action, Duration::from_secs(3)).unwrap();
+        assert!(!call(HelperAction::ClearMoonlightLaunchGuard { launch_id: 1 }).ok);
+        let set = |epoch| {
+            call(HelperAction::SetApollo126Gate {
+                owner_id: "controller".into(),
+                policy: Apollo126Policy::Prefer127,
+                epoch,
+                lease_ms: 15000,
+            })
+        };
+        assert!(set(2).ok);
+        assert!(!set(1).ok);
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..6).map(|_| scope.spawn(|| set(3).ok)).collect();
+            assert_eq!(
+                calls
+                    .into_iter()
+                    .map(|c| c.join().unwrap())
+                    .filter(|v| *v)
+                    .count(),
+                1
+            );
+        });
+        let status = call(HelperAction::GetApollo126Gate).data.unwrap();
+        assert_eq!(status["epoch"], 3);
+        assert_eq!(status["verified"], true);
+        assert_eq!(status["effective"], "blocked_new_126");
+
         // 3. Invalid mode rejected cleanly
         let bad_mode = call_helper_at(
             &runtime_file,
@@ -1595,6 +1864,35 @@ mod tests {
     }
 
     #[test]
+    fn test_gate_dispatch_rejects_failed_readback() {
+        let backend = Arc::new(crate::apollo_gate::FakeGateBackend::default());
+        *backend.mismatch.lock().unwrap() = true;
+        let gates = GateManager::new(backend);
+        let monitor = ApolloFlowMonitor::new();
+        let paths = HelperPaths {
+            role: "host".into(),
+            ..Default::default()
+        };
+        let response = dispatch_helper_action(
+            &paths,
+            &gates,
+            &monitor,
+            HelperAction::SetApollo126Gate {
+                owner_id: "test".into(),
+                policy: Apollo126Policy::Prefer127,
+                epoch: 1,
+                lease_ms: 15000,
+            },
+        );
+        assert!(!response.ok);
+        let status = response.data.unwrap();
+        assert_eq!(status["verified"], false);
+        assert_eq!(status["effective"], "degraded");
+        assert_eq!(status["epoch"], 1);
+        assert!(!gates.get_host_gate(lease_clock()).verified);
+    }
+
+    #[test]
     fn test_install_helper_ps_block_ascii_and_acl() {
         let block = build_install_helper_ps_block(
             Path::new(r"C:\Users\O'Brien\Downloads\StreamLink.exe"),
@@ -1606,6 +1904,8 @@ mod tests {
         assert!(block.contains("'S-1-5-18' = 'FullControl'"));
         assert!(block.contains("'S-1-5-32-544' = 'FullControl'"));
         assert!(block.contains("S-1-5-21-100-200-300-1001"));
+        let restricted = build_install_helper_ps_block(Path::new("x"), Path::new("y"), None);
+        assert!(!restricted.contains("$ipcRules['S-1-5-32-545']"));
         assert!(block.contains("New-Service -Name 'StreamLinkHelper'"));
     }
 }

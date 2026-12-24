@@ -12,6 +12,8 @@ mod signaling;
 mod sync_engine;
 mod win32_media;
 
+use apollo_gate::StreamTarget;
+use models::LaunchDesktopResult;
 use link_code::{decode_link_code, is_ipv4_endpoint, persist_wg_conf_endpoint};
 use models::{
     load_config, save_config, AppConfig, AppStateSnapshot, ClientSetupOptions, EnvProbeReport,
@@ -20,9 +22,9 @@ use models::{
 };
 use network_probe::{detect_existing_config_readonly, probe_environment};
 use provisioner::{
-    apply_apollo_display_mode_smart, apply_auto_start_smart, launch_moonlight_desktop,
-    open_browser_url, patch_local_clash_verge, prepare_host_config_fast,
-    reapply_host_tunnels_smart, run_client_setup_pipeline, run_host_setup_pipeline,
+    apply_apollo_display_mode_smart, apply_auto_start_smart, open_browser_url,
+    patch_local_clash_verge, prepare_host_config_fast, reapply_host_tunnels_smart,
+    run_client_setup_pipeline, run_host_setup_pipeline,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -212,14 +214,6 @@ async fn generate_fresh_link_code(
     save_config(&cfg)?;
     state.sync.restart(cfg.clone());
 
-    // Update helper status immediately in cache and run full network probe asynchronously
-    // so the UI returns in ~1-2s instead of blocking on external pings/HTTP probes.
-    if used_helper || helper_just_installed {
-        if let Ok(mut p) = state.probe_cache.lock() {
-            p.helper_ready = true;
-            p.helper_version = helper_service::HELPER_VERSION.to_string();
-        }
-    }
     let cfg_probe = cfg.clone();
     let app_bg = app.clone();
     std::thread::spawn(move || {
@@ -244,12 +238,255 @@ fn set_toggles(state: State<'_, SharedState>, clipboard_enabled: bool, mic_enabl
     Ok(())
 }
 
+fn recover_moonlight() -> Result<(), String> {
+    if moonlight::find_moonlight_pids().is_empty() {
+        moonlight::restore_journal_if_safe(
+            moonlight::DEFAULT_REG_ROOT,
+            &models::streamlink_data_dir().join(moonlight::JOURNAL_FILENAME),
+        )?;
+    }
+    Ok(())
+}
+
+fn guard_launch(target: StreamTarget, launch_id: u64) -> Result<(), String> {
+    let status: apollo_gate::ClientLaunchGuardStatus =
+        sync_engine::helper_data(helper_service::HelperAction::SetMoonlightLaunchGuard {
+            target,
+            launch_id,
+            lease_ms: 30000,
+        })?;
+    if !status.active
+        || !status.verified
+        || status.target != Some(target)
+        || status.launch_id != launch_id
+    {
+        return Err("Moonlight launch guard unverified".into());
+    }
+    Ok(())
+}
+
+struct LaunchLease {
+    sync: Arc<SyncController>,
+    connection: u64,
+    request: String,
+    id: u64,
+    guarded: bool,
+}
+
+impl Drop for LaunchLease {
+    fn drop(&mut self) {
+        if self.guarded {
+            let clear =
+                helper_service::HelperAction::ClearMoonlightLaunchGuard { launch_id: self.id };
+            if let Err(e) = sync_engine::helper_data::<apollo_gate::ClientLaunchGuardStatus>(clear)
+            {
+                self.sync.push_log(&e);
+            }
+        }
+        self.sync.release_stream(self.connection, &self.request);
+    }
+}
+
+fn launch_worker(sync: Arc<SyncController>, direct: bool) -> Result<LaunchDesktopResult, String> {
+    static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LAUNCH
+        .try_lock()
+        .map_err(|_| "Moonlight launch in progress")?;
+    recover_moonlight()?;
+    let exe = network_probe::find_moonlight_exe().ok_or("Moonlight.exe not found")?;
+    if !direct {
+        moonlight::spawn_moonlight_gui(&exe)?;
+        return Ok(LaunchDesktopResult {
+            mode: "gui".into(),
+            target_ip: String::new(),
+            message: "Moonlight opened".into(),
+        });
+    }
+
+    let cfg = load_config();
+    if cfg.mode != "client" {
+        return Err("Client configuration required".into());
+    }
+    sync.recheck();
+    let t = sync.snapshot_telemetry();
+    if matches!(t.apollo_session.as_str(), "starting" | "active" | "ending") {
+        return Err(format!(
+            "Apollo {} on {}",
+            t.apollo_session, t.apollo_stream_path
+        ));
+    }
+    if !moonlight::find_moonlight_pids().is_empty() {
+        if t.apollo_session != "idle" || !t.sync_connected {
+            return Err("Cannot verify Moonlight is idle".into());
+        }
+        if !moonlight::request_graceful_close_moonlight(Duration::from_secs(3))? {
+            return Err("Close Moonlight before launching".into());
+        }
+        recover_moonlight()?;
+    }
+    let manual =
+        cfg.network_mode == "all_scenario" && t.manual_override_126_remaining_ms.unwrap_or(0) > 0;
+    let (target, ip) = if t.client_127_ok == Some(true) && !manual {
+        (StreamTarget::Wg127, "10.126.127.1")
+    } else if cfg.network_mode == "all_scenario" {
+        (StreamTarget::Et126, "10.126.126.1")
+    } else {
+        return Err("Apollo 127 unavailable in direct mode".into());
+    };
+    let req = link_code::generate_hex_secret(16);
+    let connection = sync.prepare_stream(target, &req)?;
+    let mut lease = LaunchLease {
+        sync: sync.clone(),
+        connection,
+        request: req,
+        id: sync_engine::now_epoch_ms(),
+        guarded: false,
+    };
+    if helper_service::is_helper_ready_for(&cfg) {
+        lease.guarded = true;
+        guard_launch(target, lease.id)?;
+    } else if target == StreamTarget::Wg127 {
+        return Err("Repair the client Helper to verify the 127 launch guard".into());
+    }
+    if target == StreamTarget::Wg127
+        && !network_probe::service_is_running(&format!("WireGuardTunnel${}", cfg.wg_interface))
+    {
+        return Err("WireGuard stopped during admission".into());
+    }
+    let info = network_probe::probe_apollo_serverinfo(ip, 47989, 1200)?;
+    let root = moonlight::DEFAULT_REG_ROOT;
+    let journal = models::streamlink_data_dir().join(moonlight::JOURNAL_FILENAME);
+    let host = moonlight::inspect_moonlight_host(root, &info.uniqueid)?;
+    let check = || {
+        let fresh = sync.snapshot_telemetry();
+        if !sync.connection_valid(connection)
+            || !fresh.apollo_gate_verified
+            || (target == StreamTarget::Et126) != (fresh.apollo_gate_126 == "allowed")
+            || matches!(
+                fresh.apollo_session.as_str(),
+                "active" | "ending" | "unknown"
+            )
+        {
+            return Err("Host admission changed".into());
+        }
+        if target == StreamTarget::Et126 && !manual && fresh.client_127_ok == Some(true) {
+            return Err("127 recovered. Retry launch".into());
+        }
+        Ok(())
+    };
+    if !host.paired || host.ambiguous || !host.has_srvcert {
+        check()?;
+        moonlight::spawn_moonlight_gui(&exe)?;
+        open_browser_url(&format!("https://{ip}:47990/pin"))?;
+        return Ok(LaunchDesktopResult {
+            mode: "pairing_gui".into(),
+            target_ip: ip.into(),
+            message: format!("Pair Moonlight with {ip} and retry"),
+        });
+    }
+    if moonlight::detect_portable_moonlight(&exe) {
+        return Err("Portable Moonlight.ini unsupported".into());
+    }
+    moonlight::launch_calibrated(
+        root,
+        &journal,
+        &exe,
+        &info.uniqueid,
+        ip,
+        47989,
+        "Virtual Display",
+        check,
+    )
+    .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let mut renewed = std::time::Instant::now();
+        while !moonlight::find_moonlight_pids().is_empty() {
+            if lease.guarded && renewed.elapsed() >= Duration::from_secs(10) {
+                if let Err(e) = guard_launch(target, lease.id) {
+                    sync.push_log(&e);
+                }
+                renewed = std::time::Instant::now();
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if let Err(e) = recover_moonlight() {
+            sync.push_log(&e);
+        }
+        drop(lease);
+    });
+    Ok(LaunchDesktopResult {
+        mode: "direct".into(),
+        target_ip: ip.into(),
+        message: format!("Moonlight launched for {ip}"),
+    })
+}
+
+async fn prepare_and_launch_desktop(
+    state: State<'_, SharedState>,
+    direct_stream: bool,
+) -> Result<LaunchDesktopResult, String> {
+    let sync = state.sync.clone();
+    tokio::task::spawn_blocking(move || launch_worker(sync, direct_stream))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
-fn launch_desktop(state: State<'_, SharedState>, direct_stream: bool) -> Result<(), String> {
-    let runtime = state.sync.snapshot_telemetry();
-    let probe = state.probe_cache.lock().unwrap().clone();
-    let target = resolve_preferred_host_ip(&runtime, &probe);
-    launch_moonlight_desktop(target, direct_stream)
+async fn launch_desktop(
+    state: State<'_, SharedState>,
+    direct_stream: bool,
+) -> Result<LaunchDesktopResult, String> {
+    prepare_and_launch_desktop(state, direct_stream).await
+}
+
+#[tauri::command]
+async fn recheck_and_calibrate(state: State<'_, SharedState>) -> Result<EnvProbeReport, String> {
+    let sync = state.sync.clone();
+    tokio::task::spawn_blocking(move || sync.recheck())
+        .await
+        .map_err(|e| e.to_string())?;
+    probe_env(state).await
+}
+
+#[tauri::command]
+async fn repair_helper_service(state: State<'_, SharedState>) -> Result<EnvProbeReport, String> {
+    tokio::task::spawn_blocking(|| -> Result<(), String> {
+        let cfg = load_config();
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        helper_service::install_or_upgrade_helper_elevated(&cfg, &exe)?;
+        if !helper_service::is_helper_ready_for(&cfg) {
+            return Err("Helper verification failed".into());
+        }
+        let resp = helper_service::call_helper(
+            helper_service::HelperAction::EnsureStreamFirewall,
+            Duration::from_secs(30),
+        )?;
+        if !resp.ok {
+            return Err(resp.message);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    recheck_and_calibrate(state).await
+}
+
+#[tauri::command]
+async fn set_manual_126_override(
+    state: State<'_, SharedState>,
+    enabled: bool,
+    duration_secs: u64,
+) -> Result<(), String> {
+    let sync = state.sync.clone();
+    tokio::task::spawn_blocking(move || {
+        sync.manual_override(if enabled {
+            duration_secs.clamp(1, 900) * 1000
+        } else {
+            0
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -335,6 +572,19 @@ fn reset_config(state: State<'_, SharedState>) -> Result<AppConfig, String> {
 }
 
 fn run_cli_self_test() -> Result<(), String> {
+    let (gate, _) =
+        apollo_gate::reduce_gate(&Default::default(), apollo_gate::GateEvent::Direct(true), 0);
+    assert_eq!(gate.desired, apollo_gate::Apollo126Policy::DirectOnly);
+    let mut flow = apollo_monitor::FlowWindowTracker::default();
+    flow.record(1, apollo_monitor::StreamPath::Wg127, 100000);
+    assert!(flow.stats(2, true).1.unwrap_or_default() > 0);
+    let info =
+        moonlight::parse_apollo_serverinfo_xml("<root><uniqueid>selftest</uniqueid></root>")?;
+    assert_eq!(info.uniqueid, "selftest");
+    // Invalid addresses must be rejected before registry or process changes.
+    let absent = Path::new("");
+    assert!(moonlight::spawn_moonlight_direct(absent, "invalid", "Virtual Display").is_err());
+    assert!(moonlight::calibrate_moonlight_host("", absent, absent, "", "invalid", 47989).is_err());
     // 1. LinkCode codec + Curve25519 keypair + endpoint helper
     let (hpriv, hpub) = link_code::generate_wg_keypair();
     let (cpriv, cpub) = link_code::generate_wg_keypair();
@@ -651,6 +901,8 @@ fn run_cli_render_e2e_configs(out_dir: &Path) -> Result<(), String> {
 
 fn run_cli_install_helper_e2e(et_dir: &str) -> Result<(), String> {
     let mut cfg = AppConfig::default();
+    cfg.mode = "host".into();
+    cfg.network_mode = "all_scenario".into();
     cfg.et_dir = et_dir.trim().to_string();
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     helper_service::install_or_upgrade_helper_elevated(&cfg, &exe)?;
@@ -772,6 +1024,9 @@ fn main() {
     let start_in_tray = args.iter().any(|a| a == "--tray");
     let cfg = load_config();
     let sync = SyncController::new(cfg.clone());
+    if let Err(e) = recover_moonlight() {
+        sync.push_log(&e);
+    }
     if cfg.mode == "host" || cfg.mode == "client" {
         sync.start();
     }
@@ -808,14 +1063,22 @@ fn main() {
                         }
                     }
                     "desktop" => {
-                        let target = if let Some(st) = app.try_state::<SharedState>() {
-                            let runtime = st.sync.snapshot_telemetry();
-                            let probe = st.probe_cache.lock().unwrap().clone();
-                            resolve_preferred_host_ip(&runtime, &probe)
-                        } else {
-                            "10.126.127.1"
-                        };
-                        let _ = launch_moonlight_desktop(target, false);
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app.state::<SharedState>();
+                            match prepare_and_launch_desktop(state.clone(), true).await {
+                                Ok(result) => state.sync.push_log(&result.message),
+                                Err(e) => {
+                                    state.sync.push_log(&e);
+                                    let _ = app.emit("launch-error", &e);
+                                    if let Some(w) = app.get_webview_window("main") {
+                                        let _ = w.show();
+                                        let _ = w.unminimize();
+                                        let _ = w.set_focus();
+                                    }
+                                }
+                            }
+                        });
                     }
                     "quit" => {
                         if let Some(st) = app.try_state::<SharedState>() {
@@ -882,6 +1145,9 @@ fn main() {
             generate_fresh_link_code,
             set_toggles,
             launch_desktop,
+            recheck_and_calibrate,
+            repair_helper_service,
+            set_manual_126_override,
             open_pairing,
             force_upgrade_v6,
             patch_clash_bypass,

@@ -201,22 +201,6 @@ pub fn get_runtime_wg_endpoint(wg_exe: &str, iface: &str, peer_pubkey: &str) -> 
     None
 }
 
-pub fn read_conf_wg_endpoint(conf_path: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(conf_path).ok()?;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with("Endpoint") {
-            if let Some((_, rhs)) = t.split_once('=') {
-                let v = rhs.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 pub fn service_is_running(name: &str) -> bool {
     let out = Command::new("sc")
         .args(["query", name])
@@ -573,9 +557,13 @@ pub fn probe_environment(cfg: &AppConfig) -> EnvProbeReport {
         (None, None)
     };
 
-    let wg_ep = get_runtime_wg_endpoint(&cfg.wg_exe, &cfg.wg_interface, &cfg.peer_wg_pubkey)
-        .or_else(|| read_conf_wg_endpoint(&cfg.wg_conf_path))
-        .unwrap_or_default();
+    // Empty means no live evidence. Persisted configuration is not a runtime endpoint.
+    let wg_ep = if wg_running {
+        get_runtime_wg_endpoint(&cfg.wg_exe, &cfg.wg_interface, &cfg.peer_wg_pubkey)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     let existing = detect_existing_config_readonly();
     let (can_adopt, role_hint) = match existing {
@@ -583,14 +571,22 @@ pub fn probe_environment(cfg: &AppConfig) -> EnvProbeReport {
         None => (false, String::new()),
     };
 
-    let (helper_ready, helper_version) = match crate::helper_service::probe_helper_status() {
-        Some((ver, _)) => (true, ver),
-        None => (false, String::new()),
-    };
+    let (helper_ready, helper_version, helper_compatible) =
+        match crate::helper_service::probe_helper_status() {
+            Some((ver, paths)) => {
+                let compatible =
+                    ver == crate::helper_service::HELPER_VERSION && paths.matches_config(cfg);
+                (true, ver, compatible)
+            }
+            None => (false, String::new(), false),
+        };
 
     EnvProbeReport {
         is_admin: is_admin(),
         helper_ready,
+        helper_compatible,
+        helper_needs_upgrade: !helper_compatible
+            && (helper_ready || matches!(cfg.mode.as_str(), "host" | "client")),
         helper_version,
         hostname: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string()),
         local_ipv4: local_v4,
@@ -623,6 +619,37 @@ pub fn probe_environment(cfg: &AppConfig) -> EnvProbeReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serverinfo_direct_http_and_limit() {
+        use std::io::{Read, Write};
+        for size in [0, 65536] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let worker = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0; 1];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(request.starts_with(b"GET /serverinfo HTTP/1.0\r\n"));
+                let _ = write!(
+                    socket,
+                    "HTTP/1.0 200 OK\r\n\r\n<root><uniqueid>test</uniqueid>{}</root>",
+                    " ".repeat(size)
+                );
+            });
+            let result = probe_apollo_serverinfo("127.0.0.1", port, 1200);
+            worker.join().unwrap();
+            if size == 0 {
+                assert_eq!(result.unwrap().uniqueid, "test");
+            } else {
+                assert!(result.unwrap_err().contains("64 KiB"));
+            }
+        }
+    }
 
     #[test]
     fn test_parse_ping_rtt_ms_english_and_chinese() {
@@ -739,4 +766,61 @@ dev_name = "easytier0"
     }
 }
 
-
+// A direct socket bypasses system proxies. Both time and allocation are bounded.
+pub fn probe_apollo_serverinfo(
+    ip: &str,
+    port: u16,
+    timeout_ms: u64,
+) -> Result<crate::moonlight::ApolloServerInfo, String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::new(ip.parse().map_err(|_| "invalid Apollo IP")?, port);
+    let timeout = std::time::Duration::from_millis(timeout_ms.clamp(1, 5000));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut socket =
+        std::net::TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    socket
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    write!(
+        socket,
+        "GET /serverinfo HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Apollo probe deadline exceeded".into());
+        }
+        socket
+            .set_read_timeout(Some(remaining))
+            .map_err(|e| e.to_string())?;
+        let mut buf = [0; 4096];
+        let n = socket.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if data.len() + n > 65536 {
+            return Err("Apollo response exceeds 64 KiB".into());
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+    let response = std::str::from_utf8(&data).map_err(|e| e.to_string())?;
+    let (headers, xml) = response
+        .split_once("\r\n\r\n")
+        .ok_or("invalid HTTP response")?;
+    if !headers
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|s| s == "200")
+    {
+        return Err("Apollo HTTP response was unsuccessful".into());
+    }
+    crate::moonlight::parse_apollo_serverinfo_xml(xml)
+}

@@ -1,5 +1,6 @@
 <#
 .SYNOPSIS
+    WARNING: DISPOSABLE WINDOWS CI ONLY. Installs and removes services and configuration.
     Real Windows End-to-End Connectivity & Packaging Test Suite for StreamLink.
     Designed for GitHub Actions windows-latest (Admin=true) and compatible with both
     Windows PowerShell 5.1 and PowerShell 7+ (pure ASCII, no PS7-only chaining operators).
@@ -15,6 +16,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Disposable GitHub-hosted Windows CI only. Never run on a configured machine.'
+}
+. "$PSScriptRoot\e2e_apollo_path.ps1"
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -277,6 +282,74 @@ function Test-TcpEchoOverTunnel {
         if ($null -ne $serverClient) { try { $serverClient.Dispose() } catch {} }
         if ($null -ne $listener) { try { $listener.Stop() } catch {} }
     }
+}
+
+function Test-HelperAdmission {
+    $paths = Invoke-StreamLinkHelper ping
+    if ($paths.role -ne 'host' -or $paths.network_mode -ne 'all_scenario') {
+        throw 'CI Helper must use the all_scenario host profile'
+    }
+    $null = Invoke-StreamLinkHelper ensure_stream_firewall
+    $null = Invoke-StreamLinkHelper ensure_stream_firewall
+    foreach ($network in @('WG','ET')) {
+        $subnet = if ($network -eq 'WG') { 127 } else { 126 }
+        $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name "StreamLink-$network-ICMPv4"
+        $address = $rule | Get-NetFirewallAddressFilter
+        $port = $rule | Get-NetFirewallPortFilter
+        if (@($rule).Count -ne 1 -or $rule.Enabled -ne 'True' -or $rule.Action -ne 'Allow' -or
+            $rule.Direction -ne 'Inbound' -or $port.Protocol -notin @('ICMPv4','1') -or
+            "$($port.IcmpType)" -notmatch '^8(:Any)?$' -or
+            "$($address.LocalAddress)" -ne "10.126.$subnet.1" -or
+            "$($address.RemoteAddress)" -ne "10.126.$subnet.2") {
+            throw "Unexpected $network ICMP rule"
+        }
+    }
+    # No Apollo installation on the runner. Exercise safe fallback and readback.
+    $request = @{ owner_id = [guid]::NewGuid().ToString('N'); policy = 'allow_fallback'; epoch = 1; lease_ms = 15000 }
+    $written = Invoke-StreamLinkHelper set_apollo126_gate $request
+    $rejected = $false
+    try {
+        $null = Invoke-StreamLinkHelper set_apollo126_gate $request
+    } catch {
+        if ($_.Exception.Message -ne 'Helper 1.1.5 failed: set_apollo126_gate') { throw }
+        $rejected = $true
+    }
+    if (!$rejected) { throw 'Duplicate gate epoch accepted' }
+    $gate = Invoke-StreamLinkHelper get_apollo126_gate
+    foreach ($status in @($written, $gate)) {
+        if ($status.epoch -ne 1 -or $status.desired -ne 'allow_fallback' -or
+            $status.effective -ne 'allowed' -or $status.verified -ne $true) {
+            throw 'Unexpected fallback gate readback'
+        }
+    }
+    # A missing Apollo executable cannot produce a verified block. The write
+    # may return an IPC error; always inspect the actual state independently.
+    try {
+        $request.policy = 'prefer127'
+        $request.epoch = 2
+        try {
+            $null = Invoke-StreamLinkHelper set_apollo126_gate $request
+        } catch {
+            if ($_.Exception.Message -ne 'Helper 1.1.5 failed: set_apollo126_gate') { throw }
+        }
+        $gate = Invoke-StreamLinkHelper get_apollo126_gate
+        if ($gate.epoch -ne 2 -or $gate.desired -ne 'prefer127' -or
+            $gate.effective -ne 'degraded' -or $gate.verified -ne $false) {
+            throw 'Missing Apollo must result in an unverified degraded gate'
+        }
+    } finally {
+        $request.policy = 'allow_fallback'
+        $request.epoch = 3
+        $restored = Invoke-StreamLinkHelper set_apollo126_gate $request
+        if ($restored.epoch -ne 3 -or $restored.effective -ne 'allowed' -or !$restored.verified) {
+            throw 'Failed to restore fallback after degraded gate check'
+        }
+    }
+    $flow = Invoke-StreamLinkHelper get_apollo_flow_stats
+    if ($flow.session -notin @('idle','unknown') -or $flow.stream_path -notin @('none','unknown')) {
+        throw 'Unexpected video on clean runner'
+    }
+    Write-Host '[PASS] Helper 1.1.5 admission, monitoring and ICMP rules'
 }
 
 # Resolve inputs & prepare clean ASCII temp workspace
@@ -717,6 +790,7 @@ try {
     # STEP F: Real StreamLinkHelper Windows Service + Fast Parallel Reapply E2E
     # =========================================================================
     Write-Step "Step F: Real StreamLinkHelper Windows Service & Fast Parallel Reapply E2E"
+    $existingRules = @(Get-NetFirewallRule -Name 'StreamLink-*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
     try {
         $instHelper = Invoke-NativeProcess -FilePath $resolvedExe -Arguments @('--install-helper-e2e', $etDir) -TimeoutSeconds 60
         if ($instHelper.Stdout) { Write-Host $instHelper.Stdout.TrimEnd() }
@@ -735,6 +809,8 @@ try {
         if (-not (Test-Path 'C:\ProgramData\StreamLink\ipc\runtime.json')) {
             throw "Step F failed: C:\ProgramData\StreamLink\ipc\runtime.json missing"
         }
+
+        Test-HelperAdmission
 
         # Pass 1: Cold reapply via IPC (installs easytier service & wg_v6 in parallel)
         $ipc1 = Invoke-NativeProcess -FilePath $resolvedExe -Arguments @('--test-helper-ipc') -TimeoutSeconds 60
@@ -773,7 +849,9 @@ try {
             if (Get-Service -Name 'easytier' -ErrorAction SilentlyContinue) {
                 Stop-Service -Name 'easytier' -Force -ErrorAction SilentlyContinue
                 if (Test-Path $etCli) { & $etCli service uninstall 2>&1 | Out-Null }
-                & sc.exe delete easytier 2>&1 | Out-Null
+                if (Get-Service -Name 'easytier' -ErrorAction SilentlyContinue) {
+                    & sc.exe delete easytier 2>&1 | Out-Null
+                }
             }
             Get-Process -Name 'easytier-core' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             if (Get-Service -Name $wgSvcName -ErrorAction SilentlyContinue) {
@@ -783,6 +861,18 @@ try {
             Remove-Item -Recurse -Force 'C:\Tools\WireGuard' -ErrorAction SilentlyContinue
         } catch {
             Write-Host ("[CLEANUP] Step F warning: " + $_.Exception.Message)
+        } finally {
+            Get-NetFirewallRule -Name 'StreamLink-*' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notin $existingRules -and $_.Group -eq 'StreamLink' } | Remove-NetFirewallRule
+            foreach ($name in @('StreamLinkHelper', 'easytier', $wgSvcName)) {
+                for ($i = 0; $i -lt 20; $i++) {
+                    if (!(Get-Service -Name $name -ErrorAction SilentlyContinue)) { break }
+                    Start-Sleep -Milliseconds 250
+                }
+                if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
+                    throw "Service remains after cleanup: $name"
+                }
+            }
         }
     }
 

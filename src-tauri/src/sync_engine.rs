@@ -1,3 +1,10 @@
+use crate::apollo_gate::{
+    reduce_gate, GateEffect, GateEvent, GateReducerState, GateStatus, StreamTarget,
+};
+use crate::apollo_monitor::{ApolloFlowSnapshot, ApolloLogTracker, ApolloSessionState as Session};
+use crate::helper_service::{self, HelperAction};
+use serde_json::{json, Value};
+
 use crate::link_code::{is_ipv4_endpoint, persist_wg_conf_endpoint};
 use crate::models::{AppConfig, RuntimeTelemetry};
 use crate::network_probe::{
@@ -6,9 +13,8 @@ use crate::network_probe::{
 };
 use crate::signaling;
 use crate::win32_media::{
-    build_mic_packet, check_apollo_stream_active, get_clipboard_sequence, parse_mic_packet,
-    pcm16_rms, read_clipboard, run_wave_in_capture, run_wave_out_playback, write_clipboard,
-    MIC_FRAME_BYTES,
+    build_mic_packet, get_clipboard_sequence, parse_mic_packet, pcm16_rms, read_clipboard,
+    run_wave_in_capture, run_wave_out_playback, write_clipboard, MIC_FRAME_BYTES,
 };
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -200,7 +206,390 @@ pub fn hot_update_wireguard_endpoint(
     ok
 }
 
+#[derive(Default)]
+struct PathControl {
+    gate: GateReducerState,
+    last_ack: u64,
+    last_status: Option<Instant>,
+    pending: Option<(String, std::sync::mpsc::Sender<Value>)>,
+}
+
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn wire_name(v: impl serde::Serialize) -> String {
+    json!(v).as_str().unwrap_or_default().to_owned()
+}
+
+pub fn helper_data<T: serde::de::DeserializeOwned>(action: HelperAction) -> Result<T, String> {
+    let reply = helper_service::call_helper(action, Duration::from_millis(1200))?;
+    if !reply.ok {
+        return Err(reply.message);
+    }
+    if reply.version != helper_service::HELPER_VERSION {
+        return Err("Helper version mismatch".into());
+    }
+    serde_json::from_value(reply.data.ok_or("Missing Helper readback")?).map_err(|e| e.to_string())
+}
+
+impl SyncController {
+    #[cfg(test)]
+    fn gate_request(&self, action: HelperAction) -> Result<GateStatus, String> {
+        match action {
+            HelperAction::SetApollo126Gate {
+                owner_id,
+                policy,
+                epoch,
+                lease_ms,
+            } => self
+                .fake_gate
+                .set_host_gate(&owner_id, policy, epoch, lease_ms, clock_ms()),
+            HelperAction::GetApollo126Gate => Ok(self.fake_gate.get_host_gate(clock_ms())),
+            _ => Err("unexpected gate action".into()),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn gate_request(&self, action: HelperAction) -> Result<GateStatus, String> {
+        helper_data(action)
+    }
+
+    fn can_upgrade(&self) -> bool {
+        let p = self.path.lock().unwrap();
+        let t = self.telemetry.read().unwrap();
+        t.apollo_session == "idle"
+            && (t.mode != "client"
+                || p.last_status
+                    .is_some_and(|s| s.elapsed() < Duration::from_secs(8)))
+    }
+
+    fn connect_path(&self, id: u64, capable: bool) {
+        let mut p = self.path.lock().unwrap();
+        p.pending = None;
+        p.last_ack = 0;
+        p.last_status = None;
+        let mut t = self.telemetry.write().unwrap();
+        t.peer_gate_capable = capable;
+        t.client_127_ok = None;
+        t.client_health_age_ms = None;
+        t.client_127_rtt_ms = None;
+        if t.mode == "client" {
+            t.apollo_session = "unknown".into();
+            t.apollo_gate_verified = false;
+            p.gate.epoch = 0;
+        } else {
+            drop(t);
+            self.drive_gate(&mut p.gate, GateEvent::Connected(id));
+        }
+    }
+
+    fn drive_gate(&self, gate: &mut GateReducerState, event: GateEvent) -> bool {
+        let now = clock_ms();
+        let (next, effects) = reduce_gate(gate, event, now);
+        *gate = next;
+        let mut accepted = true;
+        for effect in effects {
+            match effect {
+                GateEffect::Apply {
+                    policy,
+                    epoch,
+                    lease_ms,
+                } => {
+                    let result = self.gate_request(HelperAction::SetApollo126Gate {
+                        owner_id: self.owner.clone(),
+                        policy,
+                        epoch,
+                        lease_ms,
+                    });
+                    let verified = result
+                        .as_ref()
+                        .is_ok_and(|s| s.verified && s.epoch == epoch && s.desired == policy);
+                    *gate = reduce_gate(gate, GateEvent::Ack { epoch, verified }, now).0;
+                    let mut t = self.telemetry.write().unwrap();
+                    t.apollo_gate_126 = if verified {
+                        wire_name(result.as_ref().unwrap().effective)
+                    } else {
+                        "degraded".into()
+                    };
+                    t.path_error = result.err().unwrap_or_else(|| {
+                        if verified {
+                            String::new()
+                        } else {
+                            "gate readback mismatch".into()
+                        }
+                    });
+                    t.last_gate_reason = if gate.direct {
+                        "direct"
+                    } else if gate.manual_override_126_until_ms.is_some() {
+                        "manual override"
+                    } else if gate.last_report_ms.is_none() {
+                        "no fresh client report"
+                    } else if gate.good_samples >= 3 {
+                        "127 healthy"
+                    } else {
+                        "fallback"
+                    }
+                    .into();
+                }
+                GateEffect::ReservationRejected => accepted = false,
+                GateEffect::ReservationExpired => {}
+            }
+        }
+        let mut t = self.telemetry.write().unwrap();
+        t.apollo_gate_verified = gate.verified;
+        t.apollo_pending_target = wire_name(gate.pending_target);
+        t.manual_override_126_remaining_ms = gate
+            .manual_override_126_until_ms
+            .map(|v| v.saturating_sub(now));
+        t.client_health_age_ms = gate.last_report_ms.map(|v| now.saturating_sub(v));
+        if gate.last_report_ms.is_none() {
+            t.client_127_ok = None;
+            t.client_127_rtt_ms = None;
+        }
+        t.apollo_session = if gate.launch_reservation.is_some() && gate.session == Session::Idle {
+            "starting".into()
+        } else {
+            wire_name(gate.session)
+        };
+        accepted && gate.verified
+    }
+
+    fn send_path_status(&self, gate: &GateReducerState) {
+        let t = self.snapshot_telemetry();
+        if !t.peer_gate_capable || gate.disconnected {
+            return;
+        }
+        self.send_safe_for(gate.generation, &json!({
+            "type":"path_status","ack_seq":gate.last_seq.unwrap_or(0),"gate_epoch":gate.epoch,
+            "gate_126":t.apollo_gate_126,"gate_verified":t.apollo_gate_verified,
+            "session":t.apollo_session,"stream_path":t.apollo_stream_path,
+            "pending_target":t.apollo_pending_target,"video_127_bps":t.apollo_video_127_bps,
+            "video_126_bps":t.apollo_video_126_bps,"manual_override_126_remaining_ms":t.manual_override_126_remaining_ms,
+            "path_error":t.path_error,"last_gate_reason":t.last_gate_reason
+        }), &[]);
+    }
+
+    fn path_message(&self, id: u64, m: &Value) {
+        let mut p = self.path.lock().unwrap();
+        if self.conn_seq.load(Ordering::SeqCst) != id {
+            return;
+        }
+        let tel = self.snapshot_telemetry();
+        if !tel.sync_connected || !tel.peer_gate_capable {
+            return;
+        }
+        let kind = m["type"].as_str().unwrap_or("");
+        if tel.mode == "client" {
+            let Some(epoch) = m["gate_epoch"].as_u64() else {
+                return;
+            };
+            if epoch < p.gate.epoch {
+                return;
+            }
+            if kind == "stream_ready" {
+                if p.pending
+                    .as_ref()
+                    .is_some_and(|(req, _)| m["request_id"] == *req)
+                {
+                    let _ = p.pending.take().unwrap().1.send(m.clone());
+                }
+            } else if kind == "path_status" {
+                let Some(ack) = m["ack_seq"].as_u64() else {
+                    return;
+                };
+                if ack < p.last_ack || ack > self.sample_seq.load(Ordering::SeqCst) {
+                    return;
+                }
+                p.last_ack = ack;
+                p.last_status = Some(Instant::now());
+                p.gate.epoch = epoch;
+                let mut t = self.telemetry.write().unwrap();
+                t.apollo_gate_verified = m["gate_verified"] == true;
+                t.apollo_gate_126 = m["gate_126"].as_str().unwrap_or("degraded").into();
+                t.apollo_session = m["session"].as_str().unwrap_or("unknown").into();
+                t.apollo_streaming = t.apollo_session == "active";
+                t.apollo_stream_path = m["stream_path"].as_str().unwrap_or("unknown").into();
+                t.apollo_pending_target = m["pending_target"].as_str().unwrap_or("").into();
+                t.apollo_video_127_bps = m["video_127_bps"].as_u64();
+                t.apollo_video_126_bps = m["video_126_bps"].as_u64();
+                t.manual_override_126_remaining_ms = m["manual_override_126_remaining_ms"].as_u64();
+                t.path_error = m["path_error"].as_str().unwrap_or("").into();
+                t.last_gate_reason = m["last_gate_reason"].as_str().unwrap_or("").into();
+            }
+            return;
+        }
+        let gate = &mut p.gate;
+        if gate.generation != id || gate.disconnected {
+            return;
+        }
+        match kind {
+            "path_health" => {
+                let (Some(seq), Some(v127_ok), Some(apollo_127_ok)) = (
+                    m["seq"].as_u64(),
+                    m["v127_ok"].as_bool(),
+                    m["apollo_127_ok"].as_bool(),
+                ) else {
+                    return;
+                };
+                if gate.last_seq.is_some_and(|s| s >= seq) {
+                    return;
+                }
+                {
+                    let mut t = self.telemetry.write().unwrap();
+                    t.client_127_ok = Some(v127_ok && apollo_127_ok);
+                    t.client_127_rtt_ms = m["rtt_127_ms"].as_u64().and_then(|v| v.try_into().ok());
+                }
+                self.drive_gate(
+                    gate,
+                    GateEvent::Sample {
+                        generation: id,
+                        seq,
+                        v127_ok,
+                        apollo_127_ok,
+                    },
+                );
+            }
+            "manual_override_126" if !gate.direct => {
+                let Some(ms) = m["duration_ms"].as_u64() else {
+                    return;
+                };
+                self.drive_gate(
+                    gate,
+                    GateEvent::ManualOverride((ms > 0).then(|| clock_ms() + ms.min(900000))),
+                );
+            }
+            "prepare_stream" => {
+                let Some(req) = m["request_id"]
+                    .as_str()
+                    .filter(|v| !v.is_empty() && v.len() <= 128)
+                else {
+                    return;
+                };
+                let Ok(target) = serde_json::from_value::<StreamTarget>(m["target"].clone()) else {
+                    return;
+                };
+                let verified = m["gate_epoch"] == gate.epoch
+                    && self.drive_gate(
+                        gate,
+                        GateEvent::Reserve {
+                            request_id: req.into(),
+                            target,
+                        },
+                    )
+                    && gate
+                        .launch_reservation
+                        .as_ref()
+                        .is_some_and(|r| r.request_id == req && r.target == target)
+                    && self
+                        .gate_request(HelperAction::GetApollo126Gate)
+                        .is_ok_and(|s| {
+                            s.verified && s.epoch == gate.epoch && s.desired == gate.desired
+                        });
+                if !verified {
+                    self.drive_gate(gate, GateEvent::Release(req.into()));
+                }
+                self.send_safe_for(id,&json!({"type":"stream_ready","request_id":req,"target":target,"gate_epoch":gate.epoch,"verified":verified,
+                    "error":if verified { "" } else { "Host gate not ready or session busy" }}),&[]);
+            }
+            "release_stream" => {
+                if let Some(req) = m["request_id"].as_str() {
+                    self.drive_gate(gate, GateEvent::Release(req.into()));
+                }
+            }
+            _ => return,
+        }
+        self.send_path_status(gate);
+    }
+
+    pub fn manual_override(&self, ms: u64) -> Result<(), String> {
+        let ms = ms.min(900000);
+        let cfg = self.cfg.lock().unwrap().clone();
+        if cfg.network_mode != "all_scenario" {
+            return Err("Direct mode requires 127".into());
+        }
+        if cfg.mode == "host" {
+            let mut p = self.path.lock().unwrap();
+            let ok = self.drive_gate(
+                &mut p.gate,
+                GateEvent::ManualOverride((ms > 0).then(|| clock_ms() + ms)),
+            );
+            self.send_path_status(&p.gate);
+            if ok {
+                return Ok(());
+            }
+        } else if self.snapshot_telemetry().peer_gate_capable
+            && self.send_safe_for(
+                self.conn_seq.load(Ordering::SeqCst),
+                &json!({"type":"manual_override_126","duration_ms":ms}),
+                &[],
+            )
+        {
+            return Ok(());
+        }
+        Err("Host gate unavailable".into())
+    }
+
+    pub fn prepare_stream(&self, target: StreamTarget, req: &str) -> Result<u64, String> {
+        let id = self.conn_seq.load(Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(14);
+        while Instant::now() < deadline {
+            if !self.connection_valid(id) {
+                return Err("Host lacks path gate support or disconnected".into());
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let epoch = {
+                let mut p = self.path.lock().unwrap();
+                let t = self.snapshot_telemetry();
+                if matches!(t.apollo_session.as_str(), "active" | "ending") {
+                    return Err(format!("Apollo active on {}", t.apollo_stream_path));
+                }
+                if !t.apollo_gate_verified
+                    || (target == StreamTarget::Et126) != (t.apollo_gate_126 == "allowed")
+                {
+                    drop(p);
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                p.pending = Some((req.into(), tx));
+                p.gate.epoch
+            };
+            if !self.send_safe_for(id,&json!({"type":"prepare_stream","request_id":req,"target":target,"gate_epoch":epoch}),&[]) { break; }
+            let Ok(reply) = rx.recv_timeout(Duration::from_secs(3)) else {
+                self.release_stream(id, req);
+                return Err("Host gate timeout".into());
+            };
+            if reply["verified"] == true
+                && reply["target"] == json!(target)
+                && reply["gate_epoch"].as_u64().is_some_and(|v| v >= epoch)
+                && self.connection_valid(id)
+            {
+                self.telemetry.write().unwrap().apollo_session = "starting".into();
+                return Ok(id);
+            }
+            std::thread::sleep(Duration::from_millis(450));
+        }
+        Err("Host did not verify stream admission".into())
+    }
+
+    pub fn connection_valid(&self, id: u64) -> bool {
+        let t = self.snapshot_telemetry();
+        t.peer_gate_capable && t.sync_connected && self.conn_seq.load(Ordering::SeqCst) == id
+    }
+
+    pub fn release_stream(&self, id: u64, req: &str) {
+        self.send_safe_for(id, &json!({"type":"release_stream","request_id":req}), &[]);
+    }
+}
+
 pub struct SyncController {
+    #[cfg(test)]
+    fake_gate: crate::apollo_gate::GateManager,
+    owner: String,
+    path: Mutex<PathControl>,
+    sample_seq: AtomicU64,
+    measured_ms: AtomicU64,
     cfg: Mutex<AppConfig>,
     telemetry: Arc<RwLock<RuntimeTelemetry>>,
     current_stop: Mutex<Arc<AtomicBool>>,
@@ -223,12 +612,23 @@ impl SyncController {
     pub fn new(initial: AppConfig) -> Arc<Self> {
         let mut tel = RuntimeTelemetry::default();
         tel.mode = initial.mode.clone();
+        tel.apollo_session = "unknown".into();
+        tel.apollo_stream_path = "unknown".into();
+        tel.apollo_gate_126 = "degraded".into();
         tel.carrier_state = "idle".to_string();
         let clip_en = initial.clipboard_enabled;
         let mic_en = initial.mic_enabled;
         let host_v6 = initial.host_ipv6_probe.clone();
         let seq = get_clipboard_sequence();
         Arc::new(Self {
+            #[cfg(test)]
+            fake_gate: crate::apollo_gate::GateManager::new(Arc::new(
+                crate::apollo_gate::FakeGateBackend::default(),
+            )),
+            owner: crate::link_code::generate_hex_secret(16),
+            path: Mutex::new(PathControl::default()),
+            sample_seq: AtomicU64::new(0),
+            measured_ms: AtomicU64::new(0),
             cfg: Mutex::new(initial),
             telemetry: Arc::new(RwLock::new(tel)),
             current_stop: Mutex::new(Arc::new(AtomicBool::new(false))),
@@ -292,6 +692,10 @@ impl SyncController {
 
     pub fn snapshot_telemetry(&self) -> RuntimeTelemetry {
         let mut tel = self.telemetry.read().map(|t| t.clone()).unwrap_or_default();
+        if tel.mode == "client" && tel.client_127_ok.is_some() {
+            tel.client_health_age_ms =
+                Some(clock_ms().saturating_sub(self.measured_ms.load(Ordering::Relaxed)));
+        }
         tel.mic_rms = self.mic_rms.load(Ordering::Relaxed);
         tel.mic_gate_active = self.mic_gate_active.load(Ordering::Relaxed);
         tel
@@ -333,6 +737,9 @@ impl SyncController {
         }
         if let Ok(mut t) = self.telemetry.write() {
             t.mode = new_cfg.mode.clone();
+            t.apollo_session = "unknown".into();
+            t.apollo_gate_verified = false;
+            t.peer_gate_capable = false;
             t.sync_connected = false;
             t.external_sync_detected = false;
             t.active_control_host.clear();
@@ -429,6 +836,16 @@ impl SyncController {
         }
         self.push_log(&format!("启动引擎模式: {}", cfg.mode));
 
+        if cfg.mode == "host" {
+            let mut p = self.path.lock().unwrap();
+            let epoch = p.gate.epoch;
+            p.gate = GateReducerState {
+                epoch,
+                ..Default::default()
+            };
+            self.drive_gate(&mut p.gate, GateEvent::Direct(cfg.network_mode == "direct"));
+        }
+
         // Telemetry & optional signaling loop (runs even in external passive monitor mode)
         let me_mon = Arc::clone(self);
         let stop_mon = Arc::clone(&stop);
@@ -436,9 +853,15 @@ impl SyncController {
 
         if cfg.mode == "host" {
             let me = Arc::clone(self);
+            let watcher = self.clone();
+            let flag = stop.clone();
+            std::thread::spawn(move || watcher.run_host_apollo_watcher(gen, flag));
             std::thread::spawn(move || me.run_host_loop(gen, stop));
         } else {
             let me = Arc::clone(self);
+            let worker = self.clone();
+            let flag = stop.clone();
+            std::thread::spawn(move || worker.health_worker(gen, flag));
             std::thread::spawn(move || me.run_client_loop(gen, stop));
         }
     }
@@ -451,7 +874,9 @@ impl SyncController {
             let vip_127 = if cfg.mode == "host" { "10.126.127.2" } else { "10.126.127.1" };
             let vip_126 = if cfg.mode == "host" { "10.126.126.2" } else { "10.126.126.1" };
 
-            let r127 = if wg_running && tick % 2 == 0 {
+            let r127 = if !wg_running {
+                None
+            } else if cfg.mode == "host" && tick % 2 == 0 {
                 ping_rtt_ms(vip_127, 1, 350)
             } else {
                 self.telemetry.read().ok().and_then(|t| t.rtt_127_ms)
@@ -461,25 +886,25 @@ impl SyncController {
             } else {
                 self.telemetry.read().ok().and_then(|t| t.rtt_126_ms)
             };
-            let ep = get_runtime_wg_endpoint(&cfg.wg_exe, &cfg.wg_interface, &cfg.peer_wg_pubkey)
-                .or_else(|| crate::network_probe::read_conf_wg_endpoint(&cfg.wg_conf_path))
-                .unwrap_or_default();
-            let apollo_on = if cfg.mode == "host" {
-                check_apollo_stream_active(&cfg.apollo_log_path)
+            let ep = if wg_running {
+                get_runtime_wg_endpoint(&cfg.wg_exe, &cfg.wg_interface, &cfg.peer_wg_pubkey)
+                    .unwrap_or_default()
             } else {
-                false
+                String::new()
             };
-
             if self.is_gen_stopped(gen, &stop) {
                 return;
             }
             if let Ok(mut t) = self.telemetry.write() {
-                t.rtt_127_ms = r127;
+                if cfg.mode == "host" || !wg_running {
+                    t.rtt_127_ms = r127;
+                }
+                if !wg_running && cfg.mode == "client" {
+                    t.client_127_ok = Some(false);
+                    t.client_127_rtt_ms = None;
+                }
                 t.rtt_126_ms = r126;
                 t.wg_endpoint = ep.clone();
-                if cfg.mode == "host" {
-                    t.apollo_streaming = apollo_on;
-                }
                 t.carrier_state = if r127.is_some() {
                     if !ep.is_empty() && is_ipv4_endpoint(&ep) {
                         "ipv4_fallback".to_string()
@@ -517,9 +942,15 @@ impl SyncController {
                                 if role == "client" {
                                     *self.last_host_v6.lock().unwrap() = p.ipv6.clone();
                                 }
-                                let cur_ep = get_runtime_wg_endpoint(&wg_exe, &iface, &peer_pk).unwrap_or_default();
-                                if is_ipv4_endpoint(&cur_ep) && !my_v6.is_empty() {
-                                    let _ = hot_update_wireguard_endpoint(&wg_exe, &iface, &peer_pk, &p.ipv6, port, &conf_path);
+                                let cur_ep = get_runtime_wg_endpoint(&wg_exe, &iface, &peer_pk)
+                                    .unwrap_or_default();
+                                if self.can_upgrade()
+                                    && is_ipv4_endpoint(&cur_ep)
+                                    && !my_v6.is_empty()
+                                {
+                                    let _ = hot_update_wireguard_endpoint(
+                                        &wg_exe, &iface, &peer_pk, &p.ipv6, port, &conf_path,
+                                    );
                                 }
                             }
                         }
@@ -590,6 +1021,9 @@ impl SyncController {
                     break;
                 }
             };
+            if self.conn_seq.load(Ordering::SeqCst) != conn_id {
+                break;
+            }
             let mtype = meta.get("type").and_then(|v| v.as_str()).unwrap_or("");
             match mtype {
                 "clip" => {
@@ -611,7 +1045,18 @@ impl SyncController {
                         self.push_log(&format!("收到剪贴板 [{kind}] from {peer_addr}"));
                     }
                 }
+                "path_status"
+                | "path_health"
+                | "stream_ready"
+                | "prepare_stream"
+                | "manual_override_126"
+                | "release_stream" => self.path_message(conn_id, &meta),
                 "v6_sync" => {
+                    let manual = meta["manual"] == true;
+                    if !manual && !self.can_upgrade() {
+                        self.send_safe_for(conn_id,&json!({"type":"pong","mic_active":self.mic_gate_active.load(Ordering::Relaxed)}),&[]);
+                        continue;
+                    }
                     let cfg = self.cfg.lock().unwrap().clone();
                     let peer_v6 = meta.get("ipv6").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let force = meta.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -636,9 +1081,15 @@ impl SyncController {
                         let stop_cl = Arc::clone(&stop);
                         let gen_cl = Arc::clone(&self.generation);
                         let ep_cl = Arc::clone(&self.last_peer_ep);
+                        let telemetry = self.telemetry.clone();
+                        let seq = self.conn_seq.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_millis(delay_ms));
-                            if stop_cl.load(Ordering::Relaxed) || gen_cl.load(Ordering::Relaxed) != gen {
+                            if stop_cl.load(Ordering::Relaxed)
+                                || gen_cl.load(Ordering::Relaxed) != gen
+                                || seq.load(Ordering::SeqCst) != conn_id
+                                || (!manual && telemetry.read().unwrap().apollo_session != "idle")
+                            {
                                 return;
                             }
                             if hot_update_wireguard_endpoint(
@@ -654,7 +1105,10 @@ impl SyncController {
                         });
                     } else {
                         let cur_ep = self.last_peer_ep.lock().unwrap().clone();
-                        if !peer_v6.is_empty() && (force || peer_v6 != cur_ep) {
+                        if (manual || self.can_upgrade())
+                            && !peer_v6.is_empty()
+                            && (force || peer_v6 != cur_ep)
+                        {
                             if hot_update_wireguard_endpoint(
                                 &cfg.wg_exe,
                                 &cfg.wg_interface,
@@ -721,9 +1175,23 @@ impl SyncController {
             }
         }
         if cleared_writer || self.conn_seq.load(Ordering::SeqCst) == conn_id {
+            let mut p = self.path.lock().unwrap();
+            if self.conn_seq.load(Ordering::SeqCst) != conn_id {
+                return;
+            }
+            p.pending = None;
+            if p.gate.generation == conn_id {
+                self.drive_gate(&mut p.gate, GateEvent::Disconnected(conn_id));
+            }
             if let Ok(mut t) = self.telemetry.write() {
                 if self.conn_seq.load(Ordering::SeqCst) == conn_id {
                     t.sync_connected = false;
+                    t.peer_gate_capable = false;
+                    if t.mode == "client" {
+                        t.apollo_session = "unknown".into();
+                        t.apollo_gate_verified = false;
+                        t.apollo_stream_path = "unknown".into();
+                    }
                 }
             }
         }
@@ -799,9 +1267,6 @@ impl SyncController {
             let me_mic = Arc::clone(&self);
             let stop_mic = Arc::clone(&stop);
             std::thread::spawn(move || me_mic.run_host_mic_receiver(gen, stop_mic));
-            let me_apollo = Arc::clone(&self);
-            let stop_apollo = Arc::clone(&stop);
-            std::thread::spawn(move || me_apollo.run_host_apollo_watcher(gen, stop_apollo));
         }
 
         let allowed = ["10.126.126.", "10.126.127.", "127.0.0."];
@@ -832,7 +1297,7 @@ impl SyncController {
                     let ma = self.mic_gate_active.load(Ordering::Relaxed);
                     if send_frame_json(
                         &mut conn,
-                        &serde_json::json!({"type":"auth_ok","mic_active":ma,"delayed_v6":true}),
+                        &serde_json::json!({"type":"auth_ok","path_gate_v":1,"mic_active":ma,"delayed_v6":true}),
                         &[],
                     )
                     .is_err()
@@ -851,6 +1316,7 @@ impl SyncController {
                         }
                         *guard = Some((conn_id, writer));
                     }
+                    self.connect_path(conn_id, meta["path_gate_v"] == 1);
                     if let Ok(mut t) = self.telemetry.write() {
                         t.sync_connected = true;
                         t.active_control_host = addr.to_string();
@@ -872,16 +1338,119 @@ impl SyncController {
         }
     }
 
-    fn run_host_apollo_watcher(&self, gen: u64, stop: Arc<AtomicBool>) {
+    pub fn recheck(&self) {
+        let cfg = self.cfg.lock().unwrap().clone();
+        if cfg.mode == "client" {
+            self.measure_health(&cfg);
+        } else if cfg.mode == "host" {
+            let mut p = self.path.lock().unwrap();
+            p.gate.last_apply_ms = None;
+            self.drive_gate(&mut p.gate, GateEvent::Direct(cfg.network_mode == "direct"));
+            self.send_path_status(&p.gate);
+        }
+    }
+
+    fn measure_health(&self, cfg: &AppConfig) {
+        let id = self.conn_seq.load(Ordering::SeqCst);
+        let generation = self.generation.load(Ordering::SeqCst);
+        let service = format!("WireGuardTunnel${}", cfg.wg_interface);
+        let (ok, rtt) = if service_is_running(&service) {
+            std::thread::scope(|s| {
+                let ping = s.spawn(|| ping_rtt_ms("10.126.127.1", 1, 350));
+                let ok = crate::network_probe::probe_apollo_serverinfo("10.126.127.1", 47989, 1200)
+                    .is_ok();
+                (ok, ping.join().unwrap_or(None))
+            })
+        } else {
+            (false, None)
+        };
+        let wg = service_is_running(&service);
+        let rtt = if wg { rtt } else { None };
+        let p = self.path.lock().unwrap();
+        if self.conn_seq.load(Ordering::SeqCst) != id
+            || self.generation.load(Ordering::SeqCst) != generation
+        {
+            return;
+        }
+        {
+            let mut t = self.telemetry.write().unwrap();
+            t.rtt_127_ms = rtt;
+            t.client_127_rtt_ms = rtt;
+            t.client_127_ok = Some(wg && ok);
+            self.measured_ms.store(clock_ms(), Ordering::Relaxed);
+            t.client_health_age_ms = Some(0);
+            if p.last_status
+                .is_none_or(|s| s.elapsed() > Duration::from_secs(8))
+            {
+                t.apollo_gate_verified = false;
+                t.apollo_session = "unknown".into();
+                t.apollo_stream_path = "unknown".into();
+            }
+            if !t.peer_gate_capable || t.mode != "client" {
+                return;
+            }
+        }
+        let seq = self.sample_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.send_safe_for(id,&json!({"type":"path_health","seq":seq,"v127_ok":wg && ok,"rtt_127_ms":rtt,
+            "apollo_127_ok":ok,"moonlight_running":!crate::moonlight::find_moonlight_pids().is_empty()}),&[]);
+    }
+
+    fn health_worker(&self, gen: u64, stop: Arc<AtomicBool>) {
+        let cfg = self.cfg.lock().unwrap().clone();
         while !self.is_gen_stopped(gen, &stop) {
-            let cfg = self.cfg.lock().unwrap().clone();
-            let active = if !self.mic_enabled.load(Ordering::Relaxed) {
-                false
-            } else if cfg.mic_gate_mode == "always" {
-                true
+            let start = Instant::now();
+            self.measure_health(&cfg);
+            std::thread::sleep(Duration::from_secs(2).saturating_sub(start.elapsed()));
+        }
+    }
+
+    fn run_host_apollo_watcher(&self, gen: u64, stop: Arc<AtomicBool>) {
+        let cfg = self.cfg.lock().unwrap().clone();
+        let mut tracker = ApolloLogTracker::new(&cfg.apollo_log_path);
+        while !self.is_gen_stopped(gen, &stop) {
+            #[cfg(test)]
+            let local = tracker.poll_process(Some((1, 0)), clock_ms());
+            #[cfg(not(test))]
+            let local = tracker.poll(clock_ms());
+            #[cfg(test)]
+            let flow: Option<ApolloFlowSnapshot> = None;
+            #[cfg(not(test))]
+            let flow = helper_data::<ApolloFlowSnapshot>(HelperAction::GetApolloFlowStats).ok();
+            let session = if local == Session::Active {
+                local
             } else {
-                check_apollo_stream_active(&cfg.apollo_log_path)
+                flow.as_ref().map_or(local, |v| v.session)
             };
+            {
+                let mut p = self.path.lock().unwrap();
+                if self.is_gen_stopped(gen, &stop) {
+                    return;
+                }
+                {
+                    let mut t = self.telemetry.write().unwrap();
+                    t.apollo_streaming = session == Session::Active;
+                    t.apollo_stream_path = flow
+                        .as_ref()
+                        .map(|f| wire_name(f.stream_path))
+                        .unwrap_or_else(|| "unknown".into());
+                    t.apollo_video_127_bps = flow.as_ref().and_then(|f| f.video_127_bps);
+                    t.apollo_video_126_bps = flow.as_ref().and_then(|f| f.video_126_bps);
+                }
+                if p.gate.verified
+                    && !self
+                        .gate_request(HelperAction::GetApollo126Gate)
+                        .is_ok_and(|s| {
+                            s.verified && s.epoch == p.gate.epoch && s.desired == p.gate.desired
+                        })
+                {
+                    p.gate.verified = false;
+                    p.gate.last_apply_ms = None;
+                }
+                self.drive_gate(&mut p.gate, GateEvent::Session(session));
+                self.send_path_status(&p.gate);
+            }
+            let active = self.mic_enabled.load(Ordering::Relaxed)
+                && (cfg.mic_gate_mode == "always" || session == Session::Active);
             let prev = self.mic_gate_active.swap(active, Ordering::Relaxed);
             if prev != active {
                 let _ = self.send_safe(&serde_json::json!({"type":"mic_gate","active":active}), &[]);
@@ -1041,7 +1610,13 @@ impl SyncController {
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
                 let _ = sock.set_nodelay(true);
-                if send_frame_json(&mut sock, &serde_json::json!({"type":"auth","token":cfg_now.sync_token}), &[]).is_err() {
+                if send_frame_json(
+                    &mut sock,
+                    &serde_json::json!({"type":"auth","path_gate_v":1,"token":cfg_now.sync_token}),
+                    &[],
+                )
+                .is_err()
+                {
                     continue;
                 }
                 let Ok((reply, _)) = recv_frame_json(&mut sock) else {
@@ -1063,6 +1638,7 @@ impl SyncController {
                     }
                     *guard = Some((conn_id, writer));
                 }
+                self.connect_path(conn_id, reply["path_gate_v"] == 1);
                 if let Ok(mut t) = self.telemetry.write() {
                     t.sync_connected = true;
                     t.active_control_host = host.clone();
@@ -1070,7 +1646,6 @@ impl SyncController {
                 if let Some(ma) = reply.get("mic_active").and_then(|v| v.as_bool()) {
                     self.apply_mic_gate(ma);
                 }
-                last_disconnect = None;
                 self.push_log(&format!("已连接到主机控制通道 {host}:{}", cfg_now.sync_port));
                 connected = true;
                 self.handle_incoming_loop(gen, conn_id, Arc::clone(&stop), sock, host.clone());
@@ -1132,6 +1707,10 @@ impl SyncController {
             let v4_fb_probe = if cfg.host_ipv4_fallback.is_empty() { "223.5.5.5" } else { &cfg.host_ipv4_fallback };
             let cur_v4 = get_outbound_local_ipv4(v4_fb_probe);
             let manual = self.manual_upgrade_req.swap(false, Ordering::Relaxed);
+            if !manual && !self.can_upgrade() {
+                self.send_safe(&json!({"type":"ping"}), &[]);
+                continue;
+            }
             if manual {
                 v6_blocked_ip.clear();
                 drain_attempts.clear();
@@ -1187,10 +1766,13 @@ impl SyncController {
                             last_drain = Instant::now();
                             self.push_log(&format!("检测到卡在 IPv4 ({rt_ep})，执行无回弹 IPv6 切换 ({att}/2)"));
 
+                            if !manual && !self.can_upgrade() {
+                                continue;
+                            }
                             control_wg_service(&cfg.wg_interface, "stop");
                             let _ = persist_wg_conf_endpoint(&cfg.wg_conf_path, &host_v6, cfg.wg_port);
                             std::thread::sleep(Duration::from_millis(350));
-                            let _ = self.send_safe(&serde_json::json!({"type":"v6_sync","ipv6":v6,"force":true}), &[]);
+                            let _ = self.send_safe(&serde_json::json!({"type":"v6_sync","manual":manual,"ipv6":v6,"force":true}), &[]);
                             std::thread::sleep(Duration::from_millis(600));
                             control_wg_service(&cfg.wg_interface, "start");
                             std::thread::sleep(Duration::from_millis(500));
@@ -1214,7 +1796,7 @@ impl SyncController {
                     } else if !is_ipv4_endpoint(&rt_ep) {
                         drain_attempts.remove(v6);
                     }
-                    let _ = self.send_safe(&serde_json::json!({"type":"v6_sync","ipv6":v6,"force":changed}), &[]);
+                    let _ = self.send_safe(&serde_json::json!({"type":"v6_sync","manual":manual,"ipv6":v6,"force":changed}), &[]);
                 } else {
                     v6_miss_count = v6_miss_count.saturating_add(1);
                     let debounced = v6_missing_since
@@ -1237,6 +1819,68 @@ impl SyncController {
 mod tests {
     use super::*;
     use crate::win32_media::hash_text_digest;
+
+    #[test]
+    fn stream_handshake_checks_generation_epoch_and_request() {
+        let host = SyncController::new(AppConfig {
+            mode: "host".into(),
+            ..Default::default()
+        });
+        let client = SyncController::new(AppConfig {
+            mode: "client".into(),
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client_reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut host_reader = listener.accept().unwrap().0;
+        for (controller, socket) in [(&host, &host_reader), (&client, &client_reader)] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            *controller.active_writer.lock().unwrap() = Some((2, socket.try_clone().unwrap()));
+            controller.conn_seq.store(2, Ordering::SeqCst);
+            controller.connect_path(2, true);
+            controller.telemetry.write().unwrap().sync_connected = true;
+        }
+        host.drive_gate(
+            &mut host.path.lock().unwrap().gate,
+            GateEvent::Session(Session::Idle),
+        );
+        for seq in 1..=3 {
+            client.sample_seq.store(seq, Ordering::SeqCst);
+            host.path_message(
+                2,
+                &json!({"type":"path_health","seq":seq,"v127_ok":true,"apollo_127_ok":true}),
+            );
+            let (status, _) = recv_frame_json(&mut client_reader).unwrap();
+            client.path_message(2, &status);
+        }
+        assert_eq!(
+            client.snapshot_telemetry().apollo_gate_126,
+            "blocked_new_126"
+        );
+        let worker = client.clone();
+        let launch = std::thread::spawn(move || worker.prepare_stream(StreamTarget::Wg127, "req"));
+        let (request, _) = recv_frame_json(&mut host_reader).unwrap();
+        assert_eq!(request["type"], "prepare_stream");
+        host.path_message(2, &request);
+        let (ready, _) = recv_frame_json(&mut client_reader).unwrap();
+        assert_eq!(ready["verified"], true);
+        client.path_message(1, &ready);
+        let mut stale = ready.clone();
+        stale["gate_epoch"] = json!(0);
+        client.path_message(2, &stale);
+        let mut unrelated = ready.clone();
+        unrelated["request_id"] = json!("different");
+        client.path_message(2, &unrelated);
+        assert!(client.path.lock().unwrap().pending.is_some());
+        client.path_message(2, &ready);
+        assert_eq!(launch.join().unwrap().unwrap(), 2);
+        assert_eq!(host.snapshot_telemetry().apollo_session, "starting");
+        assert!(!host.can_upgrade());
+        host.path_message(2, &json!({"type":"release_stream","request_id":"req"}));
+        assert!(host.can_upgrade());
+    }
 
     #[test]
     fn test_wire_frame_and_clipboard_pack_roundtrip() {
@@ -1379,6 +2023,7 @@ print('INTEROP_PASS')"
         host_cfg.mic_output_device = "__nonexistent_e2e_wave_out__".to_string();
         host_cfg.apollo_log_path = apollo_log.to_string_lossy().to_string();
         host_cfg.wg_exe = String::new();
+        host_cfg.wg_interface = "wg_test_isolated".into();
         host_cfg.wg_conf_path = String::new();
         host_cfg.signaling_url = String::new();
 
@@ -1472,6 +2117,7 @@ print('INTEROP_PASS')"
         client_cfg.mic_enabled = true;
         client_cfg.mic_gate_mode = "apollo".to_string();
         client_cfg.wg_exe = String::new();
+        client_cfg.wg_interface = "wg_test_isolated".into();
         client_cfg.wg_conf_path = String::new();
         client_cfg.signaling_url = String::new();
 

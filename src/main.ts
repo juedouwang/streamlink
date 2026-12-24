@@ -14,6 +14,8 @@ interface InstalledApps {
 interface EnvProbeReport {
   is_admin: boolean;
   helper_ready?: boolean;
+  helper_compatible?: boolean;
+  helper_needs_upgrade?: boolean;
   helper_version?: string;
   hostname: string;
   local_ipv4: string;
@@ -42,7 +44,27 @@ interface RefreshLinkCodeResult {
   helper_just_installed: boolean;
 }
 
+interface LaunchResult {
+  mode: "direct" | "pairing_gui" | "gui";
+  target_ip: string;
+  message: string;
+}
+
 interface RuntimeTelemetry {
+  apollo_session?: "idle" | "starting" | "active" | "ending" | "unknown";
+  apollo_stream_path?: "none" | "wg127" | "et126" | "other" | "mixed" | "unknown";
+  apollo_gate_126?: "allowed" | "blocked_new_126" | "direct_blocked_126" | "degraded";
+  apollo_gate_verified?: boolean;
+  apollo_pending_target?: "" | "wg127" | "et126";
+  apollo_video_127_bps?: number | null;
+  apollo_video_126_bps?: number | null;
+  client_127_ok?: boolean | null;
+  client_127_rtt_ms?: number | null;
+  client_health_age_ms?: number | null;
+  manual_override_126_remaining_ms?: number | null;
+  path_error?: string;
+  last_gate_reason?: string;
+  peer_gate_capable?: boolean;
   mode: string;
   carrier_state: string;
   rtt_127_ms: number | null;
@@ -161,7 +183,7 @@ function isBusy(key: string): boolean {
   return busyActions.has(key);
 }
 
-function showToast(msg: string, isError = false) {
+function showToast(msg: string, isError = false, duration = isError ? 4000 : 2400) {
   const host = document.getElementById("toast-root");
   if (!host) return;
   if (toastTimer !== null) {
@@ -173,7 +195,7 @@ function showToast(msg: string, isError = false) {
     const el = document.getElementById("toast-root");
     if (el) el.innerHTML = "";
     toastTimer = null;
-  }, isError ? 4000 : 2400);
+  }, duration);
 }
 
 function parsePeersList(raw: string): string[] {
@@ -267,21 +289,41 @@ async function copyTextSafely(text: string): Promise<boolean> {
   }
 }
 
-function carrierBadge(rt: RuntimeTelemetry, cfg: AppConfig): { cls: string; text: string } {
-  const latency = rt.rtt_127_ms ?? rt.rtt_126_ms;
-  const ms = latency !== null ? ` · ${latency} ms` : "";
-  switch (rt.carrier_state) {
-    case "ipv6_direct":
-      return { cls: "ok", text: `IPv6 直连${ms}` };
-    case "ipv4_fallback":
-      return { cls: "warn", text: `IPv4 备用${ms}` };
-    case "public_relay":
-      return { cls: "info", text: `公共节点直通${ms}` };
-    case "external":
-      return { cls: "ok", text: cfg.mode === "host" ? `主机已就绪${ms}` : `协同运行中${ms}` };
-    default:
-      return { cls: "", text: cfg.mode === "host" ? "等待连接" : "连接待机" };
+function routeBadge(rt: RuntimeTelemetry, p: EnvProbeReport) {
+  const warn = (text: string) => ({ cls: "warn", text });
+  if (rt.apollo_session === "active") {
+    if (rt.apollo_stream_path === "wg127") {
+      const endpoint = rt.wg_endpoint?.trim();
+      if (/^\[[\da-f:]+:[\da-f:]+\]:\d+$/i.test(endpoint)) {
+        return { cls: "ok", text: "串流中 · 127 / IPv6 直连" };
+      }
+      if (/^(?:\d{1,3}\.){3}\d{1,3}:\d+$/.test(endpoint)) {
+        return { cls: "info", text: "串流中 · 127 / IPv4" };
+      }
+    }
+    if (rt.apollo_stream_path === "et126") {
+      return warn(rt.apollo_pending_target === "wg127"
+        ? "走备用线 126 · 结束后切 127" : "串流中 · 126 / EasyTier");
+    }
+    return warn("串流中 · 路径待确认");
   }
+  if (!p.helper_compatible) return warn("线路保护未就绪");
+  if (rt.apollo_gate_126 === "degraded") return warn("线路保护降级");
+  const fresh = (rt.client_health_age_ms ?? 0) < 8000;
+  if (fresh && rt.client_127_ok) {
+    return { cls: "ok", text: "127 可用 · 待串流" };
+  }
+  if (fresh && rt.rtt_126_ms != null && rt.client_127_ok === false) return warn("仅备用线 126 可用");
+  return { cls: "", text: rt.sync_connected ? "正在确认主力线路" : "等待连接" };
+}
+
+function videoPath(rt: RuntimeTelemetry): string {
+  const path = rt.apollo_stream_path ?? "unknown";
+  const label = { wg127: "127 / WireGuard", et126: "126 / EasyTier", none: "无串流",
+    mixed: "多条线路", other: "其他线路", unknown: "待确认" }[path];
+  if (rt.apollo_session !== "active") return label;
+  const bps = path === "wg127" ? rt.apollo_video_127_bps : path === "et126" ? rt.apollo_video_126_bps : null;
+  return bps == null ? label : `${label} · ${bps.toLocaleString()} bps`;
 }
 
 async function runAction(key: string, task: () => Promise<void>, errorPrefix?: string): Promise<void> {
@@ -430,41 +472,19 @@ function buildHostNetworkHintHtml(): string {
           <span class="net-hint-title"><span class="dot"></span>正在探测本机网络能力...</span>
           ${refreshBtn}
         </div>
-        <div class="net-hint-desc">正在检测公网 IPv6、公网 IPv4 与 NAT 穿透能力，请稍候。</div>
+
       </div>
     `;
   }
 
-  let cls = "ok";
-  let title = "";
-  let desc = "";
-
-  if (p.has_ipv6 && p.has_public_ipv4) {
-    cls = "ok";
-    title = "IPv6 + 公网 IPv4 双直连就绪";
-    desc = `已检测到公网 IPv6 与公网 IPv4（${esc(p.public_ipv4)}），直连延迟最低；推荐保持「全场景」以兼容各类客户端网络。`;
-  } else if (p.has_ipv6) {
-    cls = "ok";
-    title = "IPv6 直连就绪（IPv4 处于 NAT 后）";
-    desc =
-      hostNetMode === "direct"
-        ? "已检测到公网 IPv6；「纯直连」模式下，客户端也需要具备公网 IPv6 才能连通。"
-        : "已检测到公网 IPv6，双端 IPv6 自动高速直连，无 IPv6 客户端自动走 EasyTier 兜底。";
-  } else if (p.has_public_ipv4) {
-    cls = "info";
-    title = `公网 IPv4 直连就绪（${esc(p.public_ipv4)}，无 IPv6）`;
-    desc = "支持公网 IPv4 建立 WireGuard 隧道；建议保留「全场景」以应对动态 IP 变化或跨网穿透。";
-  } else {
-    cls = "warn";
-    title = "双无公网 / NAT 穿透环境（无公网 IPv6 与 IPv4）";
-    desc =
-      hostNetMode === "direct"
-        ? "当前处于双无公网 NAT 环境，「纯直连」模式外网可能无法连入，建议切换为「全场景」。"
-        : "将通过 EasyTier 公共节点穿透互联；如需自建信令或节点，可展开下方高级网络设置。";
-  }
+  const cls = p.has_ipv6 ? "ok" : p.has_public_ipv4 ? "info" : "warn";
+  const title = p.has_ipv6
+    ? (p.has_public_ipv4 ? "检测到公网 IPv6 和 IPv4" : "检测到公网 IPv6")
+    : (p.has_public_ipv4 ? "检测到公网 IPv4" : "未检测到公网地址");
+  const desc = cls === "warn" && hostNetMode === "direct" ? "外网可能无法直连" : "";
 
   const clashNote = p.clash_conflict
-    ? `<div class="net-hint-sub">检测到 Clash Verge，配置时将自动写入直连避让规则。</div>`
+    ? `<div class="net-hint-sub">已检测到 Clash Verge</div>`
     : "";
 
   return `
@@ -607,7 +627,7 @@ function renderConsole(): string {
   if (!state) return "";
   const { config: cfg, probe: p, runtime: rt } = state;
   const isHost = cfg.mode === "host";
-  const badge = carrierBadge(rt, cfg);
+  const badge = routeBadge(rt, p);
   const micPct = Math.min(100, Math.round((rt.mic_rms / 5000) * 100));
 
   const fixingClash = isBusy("fix-clash");
@@ -619,12 +639,11 @@ function renderConsole(): string {
   const togglesBusy = isBusy("toggles");
   const autoStartBusy = isBusy("auto-start");
   const saveAdvBusy = isBusy("save-adv");
-  const reprobeBusy = isBusy("reprobe");
   const resetBusy = isBusy("reset-role");
 
   const clashWarn = p.clash_conflict
     ? `
-      <div class="banner banner-warn">
+      <div class="row">
         <span>检测到代理规则可能拦截直连</span>
         <button class="btn btn-primary btn-sm" type="button" id="btn-fix-clash" ${fixingClash ? "disabled" : ""}>${fixingClash ? "应用中..." : "一键避让"}</button>
       </div>
@@ -663,6 +682,7 @@ function renderConsole(): string {
             <div style="font-size:12px;color:var(--muted);margin-top:3px">远程主机</div>
           </div>
           <div class="row-wrap">
+            <button class="btn btn-ghost btn-sm" type="button" id="btn-moonlight" ${launchBusy ? "disabled" : ""}>打开 Moonlight</button>
             <button class="btn btn-ghost btn-sm" type="button" id="btn-open-pin" ${openPinBusy ? "disabled" : ""}>${openPinBusy ? "打开中..." : "首次配对"}</button>
             ${rt.carrier_state === "ipv4_fallback" ? `<button class="btn btn-sm btn-primary" type="button" id="btn-force-v6" ${forceV6Busy ? "disabled" : ""}>${forceV6Busy ? "切换中..." : "切回 IPv6"}</button>` : ""}
           </div>
@@ -675,35 +695,43 @@ function renderConsole(): string {
     ? `${p.public_ipv4}${p.has_public_ipv4 ? " (公网)" : " (NAT)"}`
     : p.local_ipv4 || "-";
 
-  const helperStatusText = p.helper_ready
-    ? `运行中${p.helper_version ? ` (v${p.helper_version})` : ""}`
-    : "首次刷新或配置时自动启用";
+  const helper = p.helper_needs_upgrade ? "需要升级" : p.helper_compatible
+    ? `v${p.helper_version || "1.1.5"} · 兼容` : "未就绪";
+  const gate = rt.apollo_gate_126 ? {
+    allowed: "允许", blocked_new_126: "限制新连接", direct_blocked_126: "纯直连限制", degraded: "降级"
+  }[rt.apollo_gate_126] : "待确认";
+  const seconds = Math.ceil((rt.manual_override_126_remaining_ms ?? 0) / 1000);
+  const disabled = isBusy("route") ? "disabled" : "";
+  const repair = `<button class="btn btn-sm btn-ghost" id="btn-repair" ${disabled}>修复后台服务</button>`;
+  const warning = [p.helper_needs_upgrade && "后台助手需要升级",
+    rt.apollo_stream_path === "et126" && "当前画面走备用线 126", rt.path_error].filter(Boolean).join(" · ");
+  const rtt = (ms?: number | null) => ms == null ? "暂无结果" : `${ms} ms`;
+  const diag = (name: string, value: string) =>
+    `<div class="diag-item"><div class="diag-label">${name}</div><div class="diag-val">${esc(value)}</div></div>`;
 
   const drawerContent = drawerOpen
     ? `
       <div class="card" style="gap:12px">
         <div class="diag-grid">
-          <div class="diag-item">
-            <div class="diag-label">主力隧道 (127)</div>
-            <div class="diag-val">${rt.rtt_127_ms !== null ? rt.rtt_127_ms + " ms" : "离线"}</div>
-          </div>
-          <div class="diag-item">
-            <div class="diag-label">备用控制线 (126)</div>
-            <div class="diag-val">${rt.rtt_126_ms !== null ? rt.rtt_126_ms + " ms" : "离线"}</div>
-          </div>
-          <div class="diag-item">
-            <div class="diag-label">WireGuard 当前节点</div>
-            <div class="diag-val">${esc(rt.wg_endpoint || p.wg_endpoint || "-")}</div>
-          </div>
-          <div class="diag-item">
-            <div class="diag-label">本机出口</div>
-            <div class="diag-val">${esc(v4Summary)} / ${p.has_ipv6 ? "IPv6 就绪" : "无 IPv6"}</div>
-          </div>
-          <div class="diag-item" style="grid-column:span 2">
-            <div class="diag-label">本地免弹窗助手</div>
-            <div class="diag-val">${esc(helperStatusText)}</div>
-          </div>
+          ${diag("实际画面路径", videoPath(rt))}
+          ${diag("126 准入闸门", `${gate} · ${rt.apollo_gate_verified ? "已验证" : "未验证"}`)}
+          ${diag("主力隧道探测 (127)", rtt(rt.rtt_127_ms))}
+          ${diag("备用控制线 (126)", rtt(rt.rtt_126_ms))}
+          ${diag("控制通道", rt.active_control_host || "未连接")}
+          ${diag("后台助手", helper)}
+          ${diag("WireGuard 当前节点", rt.wg_endpoint || "待确认")}
+          ${diag("本机出口", v4Summary)}
+          ${diag("主控端探测", rt.client_health_age_ms == null ? "暂无报告" :
+            `${rtt(rt.client_127_rtt_ms)} · ${Math.floor(rt.client_health_age_ms / 1000)} 秒前`)}
+          ${diag("线路保护", rt.peer_gate_capable === false ? "对端暂不支持" : rt.last_gate_reason || "暂无记录")}
         </div>
+        <div class="row-wrap route-actions">
+          <button class="btn btn-sm btn-primary" id="btn-calibrate" ${disabled}>重新检测并校准</button>
+          ${p.helper_needs_upgrade ? "" : repair}
+          ${cfg.network_mode === "all_scenario" ? `<button class="btn btn-sm btn-ghost" id="btn-override"
+            aria-pressed="${seconds > 0}" ${disabled}>本次允许备用线路 · ${seconds > 0 ? `取消 (${seconds}s)` : "10 分钟"}</button>` : ""}
+        </div>
+        ${clashWarn}
         <div>
           <div class="field-head">
             <div class="diag-label" style="font-size:12px">云端信令地址（双无公网可选）</div>
@@ -717,7 +745,6 @@ function renderConsole(): string {
         </div>
         <div class="row">
           <button class="btn btn-sm btn-primary" type="button" id="btn-save-adv" ${saveAdvBusy ? "disabled" : ""}>${saveAdvBusy ? "保存中..." : "保存网络设置"}</button>
-          <button class="btn btn-sm btn-ghost" type="button" id="btn-reprobe" ${reprobeBusy ? "disabled" : ""}>${reprobeBusy ? "体检中..." : "重新体检"}</button>
           <button class="btn btn-sm btn-ghost" type="button" id="btn-reset-role" ${resetBusy ? "disabled" : ""}>${resetBusy ? "重置中..." : "切换身份"}</button>
         </div>
         <div class="log-box">${rt.recent_logs.length ? rt.recent_logs.slice(-15).map(esc).join("<br/>") : "暂无运行日志"}</div>
@@ -727,7 +754,7 @@ function renderConsole(): string {
 
   return `
     ${renderHeader(badge)}
-    ${clashWarn}
+    ${warning ? `<div class="banner banner-warn route-warning" role="status"><span>${esc(warning)}</span>${p.helper_needs_upgrade ? repair : ""}</div>` : ""}
     ${heroBlock}
     <div class="toggle-grid">
       <button class="toggle-tile ${cfg.clipboard_enabled ? "on" : ""}" type="button" id="tog-clip" ${togglesBusy ? "disabled" : ""}>
@@ -1006,8 +1033,8 @@ function bindEvents() {
         });
         await refreshState();
         const sec = (Math.max(100, res.elapsed_ms) / 1000).toFixed(1);
-        if (res.helper_just_installed) {
-          showToast(`已生成新连接码（免弹窗助手已启用，以后刷新不再弹窗）`);
+        if (res.helper_just_installed && state?.probe.helper_compatible) {
+          showToast(`已生成新连接码（后台助手已就绪）`);
         } else {
           showToast(`已生成新连接码（${sec} 秒）`);
         }
@@ -1044,14 +1071,44 @@ function bindEvents() {
     );
   });
 
-  document.getElementById("btn-launch-desktop")?.addEventListener("click", () => {
-    void runAction(
-      "launch-desktop",
-      async () => {
-        await invoke("launch_desktop", { directStream: false });
-      },
-      "启动远程桌面失败"
-    );
+  function launch(directStream: boolean) {
+    void runAction("launch-desktop", async () => {
+      const result = await invoke<LaunchResult>("launch_desktop", { directStream });
+      if (result.mode === "pairing_gui") {
+        const copied = await copyTextSafely(result.target_ip);
+        showToast(`在 Moonlight 添加 ${result.target_ip}${copied ? "（已复制）" : ""}，在 Apollo 输入配对码`, false, 9000);
+      } else if (result.message) {
+        showToast(result.message);
+      }
+    }, directStream ? "启动远程桌面失败" : "打开 Moonlight 失败");
+  }
+  document.getElementById("btn-launch-desktop")?.addEventListener("click", () => launch(true));
+  document.getElementById("btn-moonlight")?.addEventListener("click", () => launch(false));
+
+  document.getElementById("btn-calibrate")?.addEventListener("click", () => {
+    void runAction("route", async () => {
+      await invoke("recheck_and_calibrate");
+      await refreshState();
+      showToast("已请求重新检测");
+    }, "校准失败");
+  });
+  document.getElementById("btn-repair")?.addEventListener("click", () => {
+    void runAction("route", async () => {
+      await invoke("repair_helper_service");
+      await invoke("probe_env");
+      await refreshState();
+      if (!state?.probe.helper_compatible) throw new Error("后台助手尚未通过检查");
+      showToast("后台助手已就绪");
+    }, "修复失败");
+  });
+  document.getElementById("btn-override")?.addEventListener("click", () => {
+    if (state?.config.network_mode !== "all_scenario") return;
+    const enabled = (state.runtime.manual_override_126_remaining_ms ?? 0) <= 0;
+    void runAction("route", async () => {
+      await invoke("set_manual_126_override", { enabled, durationSecs: 600 });
+      await refreshState();
+      showToast(enabled ? "已请求临时允许备用线路" : "已取消临时允许");
+    }, "更新备用线路失败");
   });
 
   document.getElementById("btn-open-pin")?.addEventListener("click", () => {
@@ -1183,19 +1240,6 @@ function bindEvents() {
         showToast("已保存网络设置");
       },
       "保存网络设置失败"
-    );
-  });
-
-  document.getElementById("btn-reprobe")?.addEventListener("click", () => {
-    void runAction(
-      "reprobe",
-      async () => {
-        await invoke("probe_env");
-        probeCompleted = true;
-        await refreshState();
-        showToast("体检完成");
-      },
-      "环境体检失败"
     );
   });
 

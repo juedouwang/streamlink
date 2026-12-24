@@ -624,8 +624,16 @@ mod native {
     use FWP_CONDITION_VALUE0_0 as Value;
     const BASE: u128 = 0xb2f799a7_90d5_480f_89bc_1f04cf580000;
     const PROVIDER: GUID = GUID::from_u128(BASE);
-    const DYNAMIC: GUID = GUID::from_u128(BASE + 1);
     const PERSISTENT: GUID = GUID::from_u128(BASE + 2);
+    fn next_dynamic_sublayer() -> GUID {
+        loop {
+            let raw = rand::random::<u128>();
+            let g = GUID::from_u128(raw);
+            if raw != 0 && !equal(g, PROVIDER) && !equal(g, PERSISTENT) {
+                return g;
+            }
+        }
+    }
     // Compare only semantic filter attributes; Windows BFE sets runtime flags like
     // FWPM_FILTER_FLAG_INDEXED (0x40) on ALE filters after add.
     const SEMANTIC_FILTER_FLAGS: u32 = FWPM_FILTER_FLAG_PERSISTENT
@@ -655,13 +663,16 @@ mod native {
             }
         }
     }
-    struct Engine(HANDLE);
+    struct Engine {
+        handle: HANDLE,
+        sublayer: GUID,
+    }
     // WFP engine handles are process-wide. Sessions are accessed under the backend mutex.
     unsafe impl Send for Engine {}
     impl Drop for Engine {
         fn drop(&mut self) {
             unsafe {
-                FwpmEngineClose0(self.0);
+                FwpmEngineClose0(self.handle);
             }
         }
     }
@@ -680,7 +691,15 @@ mod native {
                 &s,
                 &mut h,
             ))?;
-            let engine = Self(h);
+            let sublayer = if dynamic {
+                next_dynamic_sublayer()
+            } else {
+                PERSISTENT
+            };
+            let engine = Self {
+                handle: h,
+                sublayer,
+            };
             let mut name = label();
             let mut provider = PROVIDER;
             if !dynamic {
@@ -697,12 +716,10 @@ mod native {
             layer.displayData.name = name.as_mut_ptr();
             layer.weight = 0x7ffe;
             layer.providerKey = &mut provider;
-            layer.subLayerKey = if dynamic {
-                DYNAMIC
-            } else {
+            layer.subLayerKey = sublayer;
+            if !dynamic {
                 layer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
-                PERSISTENT
-            };
+            }
             let rc = FwpmSubLayerAdd0(h, &layer, null_mut());
             if dynamic || rc != FWP_E_ALREADY_EXISTS as u32 {
                 check(rc)?
@@ -1018,11 +1035,12 @@ mod native {
         ) -> Result<(), String> {
             let direct = g == Group::Direct;
             let client = g == Group::Client;
-            let h = if direct {
-                self.permanent.0
+            let engine = if direct {
+                &self.permanent
             } else {
-                self.temporary.0
+                &self.temporary
             };
+            let h = engine.handle;
             if enabled && app.is_none() {
                 return Err("supported executable unavailable".into());
             }
@@ -1118,12 +1136,10 @@ mod native {
                     } else {
                         FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4
                     };
-                    f.subLayerKey = if direct {
+                    if direct {
                         f.flags = FWPM_FILTER_FLAG_PERSISTENT;
-                        PERSISTENT
-                    } else {
-                        DYNAMIC
-                    };
+                    }
+                    f.subLayerKey = engine.sublayer;
                     f.action.r#type = FWP_ACTION_BLOCK;
                     f.numFilterConditions = c.len() as u32;
                     f.filterCondition = c.as_mut_ptr();

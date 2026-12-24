@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apollo_gate;
+mod apollo_monitor;
 mod helper_service;
 mod link_code;
 mod models;
+mod moonlight;
 mod network_probe;
 mod provisioner;
 mod signaling;

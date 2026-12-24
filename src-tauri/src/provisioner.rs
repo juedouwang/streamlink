@@ -1410,6 +1410,9 @@ mod tests {
         );
         assert!(!host.contains("throw 'Apollo executable missing'"));
         assert!(host.contains("StreamLink-Apollo-Allow-126"));
+        assert!(!host.contains("-DisplayName $legacy -Direction"));
+        assert!(host.contains("Get-NetFirewallRule -DisplayName $legacy -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' }"));
+        assert!(host.contains("/255\\.255\\.255\\.0$"));
         assert!(host.contains("$program -eq $apolloBin"));
         assert!(host.contains("$_.Group -eq 'StreamLink'"));
         let direct = stream_firewall_script("host", "direct");
@@ -1608,10 +1611,10 @@ function Remove-Owned([string]$name) {
 $apolloBin = @('C:\Program Files\Apollo\sunshine.exe','C:\Program Files\Apollo\apollo.exe','C:\Program Files\Sunshine\sunshine.exe') | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 if ($apolloBin) {
 foreach ($legacy in @('Apollo-Block-126','Apollo-StreamLink-VLAN')) {
-    Get-NetFirewallRule -DisplayName $legacy -Direction Inbound -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-NetFirewallRule -DisplayName $legacy -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' } | ForEach-Object {
         $rule = $_
         $program = ($rule | Get-NetFirewallApplicationFilter).Program
-        $scope = (($rule | Get-NetFirewallAddressFilter).RemoteAddress | Sort-Object) -join ','
+        $scope = (@(($rule | Get-NetFirewallAddressFilter).RemoteAddress) | ForEach-Object { ([string]$_) -replace '/255\.255\.255\.0$','/24' } | Sort-Object) -join ','
         $block = $legacy -eq 'Apollo-Block-126' -and $rule.Action -eq 'Block' -and $scope -eq '10.126.126.0/24'
         $allow = $legacy -eq 'Apollo-StreamLink-VLAN' -and $rule.Action -eq 'Allow' -and $scope -eq '10.126.126.0/24,10.126.127.0/24'
         if ($program -eq $apolloBin -and ($block -or $allow)) { $rule | Remove-NetFirewallRule }

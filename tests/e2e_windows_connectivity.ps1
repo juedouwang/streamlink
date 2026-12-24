@@ -291,6 +291,10 @@ function Test-HelperAdmission {
     }
     $null = Invoke-StreamLinkHelper ensure_stream_firewall
     $null = Invoke-StreamLinkHelper ensure_stream_firewall
+    # Exercise DisplayName + Direction pipeline form so NetSecurity parameter-set bugs cannot regress.
+    foreach ($legacy in @('Apollo-Block-126','Apollo-StreamLink-VLAN')) {
+        $null = Get-NetFirewallRule -DisplayName $legacy -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' }
+    }
     foreach ($network in @('WG','ET')) {
         $subnet = if ($network -eq 'WG') { 127 } else { 126 }
         $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name "StreamLink-$network-ICMPv4"
@@ -311,7 +315,7 @@ function Test-HelperAdmission {
     try {
         $null = Invoke-StreamLinkHelper set_apollo126_gate $request
     } catch {
-        if ($_.Exception.Message -ne 'Helper 1.1.5 failed: set_apollo126_gate') { throw }
+        if ($_.Exception.Message -ne 'Helper 1.1.6 failed: set_apollo126_gate') { throw }
         $rejected = $true
     }
     if (!$rejected) { throw 'Duplicate gate epoch accepted' }
@@ -330,7 +334,7 @@ function Test-HelperAdmission {
         try {
             $null = Invoke-StreamLinkHelper set_apollo126_gate $request
         } catch {
-            if ($_.Exception.Message -ne 'Helper 1.1.5 failed: set_apollo126_gate') { throw }
+            if ($_.Exception.Message -ne 'Helper 1.1.6 failed: set_apollo126_gate') { throw }
         }
         $gate = Invoke-StreamLinkHelper get_apollo126_gate
         if ($gate.epoch -ne 2 -or $gate.desired -ne 'prefer127' -or
@@ -349,7 +353,7 @@ function Test-HelperAdmission {
     if ($flow.session -notin @('idle','unknown') -or $flow.stream_path -notin @('none','unknown')) {
         throw 'Unexpected video on clean runner'
     }
-    Write-Host '[PASS] Helper 1.1.5 admission, monitoring and ICMP rules'
+    Write-Host '[PASS] Helper 1.1.6 admission, monitoring and ICMP rules'
 }
 
 # Resolve inputs & prepare clean ASCII temp workspace

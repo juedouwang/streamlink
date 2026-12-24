@@ -1,6 +1,6 @@
 [package]
 name = "streamlink"
-version = "1.1.7"
+version = "1.1.8"
 description = "Foolproof 2.5K/4K 120Hz IPv6-first remote desktop & virtual mic controller"
 authors = ["juedouwang"]
 edition = "2021"

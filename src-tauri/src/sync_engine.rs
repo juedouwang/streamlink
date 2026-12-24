@@ -784,7 +784,7 @@ impl SyncController {
     }
 
     fn send_safe_for(&self, conn_id: u64, meta: &serde_json::Value, payload: &[u8]) -> bool {
-        let failed = {
+        let result = {
             let mut guard = self.active_writer.lock().unwrap();
             let Some((id, ref mut sock)) = *guard else {
                 return false;
@@ -797,16 +797,16 @@ impl SyncController {
             }
             let _ = sock.shutdown(Shutdown::Both);
             *guard = None;
-            true
+            false
         };
-        if failed && self.conn_seq.load(Ordering::SeqCst) == conn_id {
+        if !result && self.conn_seq.load(Ordering::SeqCst) == conn_id {
             if let Ok(mut t) = self.telemetry.write() {
                 if self.conn_seq.load(Ordering::SeqCst) == conn_id {
                     t.sync_connected = false;
                 }
             }
         }
-        false
+        result
     }
 
     fn resolve_client_mic_target_ip(&self) -> String {
@@ -1906,6 +1906,24 @@ mod tests {
         assert_eq!(rx_meta["sha256"], digest);
         let out = unpack_clipboard(&rx_meta, &rx_pay);
         assert_eq!(out["utf8"], utf8);
+    }
+
+    #[test]
+    fn test_send_safe_for_reports_success_after_writing_frame() {
+        let controller = SyncController::new(AppConfig::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut reader = TcpStream::connect(addr).unwrap();
+        let (writer, _) = listener.accept().unwrap();
+        let conn_id = 7;
+        controller.conn_seq.store(conn_id, Ordering::SeqCst);
+        *controller.active_writer.lock().unwrap() =
+            Some((conn_id, writer.try_clone().unwrap()));
+
+        assert!(controller.send_safe_for(conn_id, &json!({"type": "ping"}), &[]));
+        let (meta, payload) = recv_frame_json(&mut reader).unwrap();
+        assert_eq!(meta["type"], "ping");
+        assert!(payload.is_empty());
     }
 
     #[test]

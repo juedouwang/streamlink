@@ -113,6 +113,33 @@ pub const CLIENT_DOWNLOADS: &[DownloadSpec] = &[
     },
 ];
 
+/// Move a completed download into place and verify that the destination is usable.
+/// Windows does not allow `rename` to overwrite an existing file, so a stale or
+/// truncated destination must be removed before retrying the move.
+async fn finalize_download(tmp_path: &Path, out_path: &Path, min_bytes: u64) -> Result<(), String> {
+    if let Err(first_err) = tokio::fs::rename(tmp_path, out_path).await {
+        if tokio::fs::metadata(out_path).await.is_err() {
+            return Err(format!("Finalize download failed: {first_err}"));
+        }
+        tokio::fs::remove_file(out_path)
+            .await
+            .map_err(|e| format!("Replace existing download failed: {e}"))?;
+        tokio::fs::rename(tmp_path, out_path)
+            .await
+            .map_err(|e| format!("Finalize download failed after replacement: {e}"))?;
+    }
+
+    let size = tokio::fs::metadata(out_path)
+        .await
+        .map_err(|e| format!("Verify downloaded file failed: {e}"))?
+        .len();
+    if size < min_bytes {
+        let _ = tokio::fs::remove_file(out_path).await;
+        return Err(format!("Downloaded file is too small: {size} bytes"));
+    }
+    Ok(())
+}
+
 pub async fn download_with_fallback(spec: &DownloadSpec, dl_dir: &Path) -> Result<PathBuf, String> {
     tokio::fs::create_dir_all(dl_dir).await.map_err(|e| e.to_string())?;
     let out_path = dl_dir.join(spec.filename);
@@ -129,6 +156,7 @@ pub async fn download_with_fallback(spec: &DownloadSpec, dl_dir: &Path) -> Resul
     let mut last_err = String::new();
     for url in spec.urls {
         let tmp = dl_dir.join(format!("{}.part", spec.filename));
+        let _ = tokio::fs::remove_file(&tmp).await;
         let Ok(resp) = client.get(*url).send().await else {
             last_err = format!("Connect failed: {url}");
             continue;
@@ -162,8 +190,10 @@ pub async fn download_with_fallback(spec: &DownloadSpec, dl_dir: &Path) -> Resul
         }
         drop(file);
         if stream_ok && total >= spec.min_bytes {
-            let _ = tokio::fs::rename(&tmp, &out_path).await;
-            return Ok(out_path);
+            match finalize_download(&tmp, &out_path, spec.min_bytes).await {
+                Ok(()) => return Ok(out_path),
+                Err(e) => last_err = format!("{url}: {e}"),
+            }
         }
         let _ = tokio::fs::remove_file(&tmp).await;
     }
@@ -1399,6 +1429,45 @@ Get-Service | Where-Object {{ $_.Name -match 'apollo|sunshine' }} | ForEach-Obje
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_finalize_download_replaces_stale_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "streamlink-download-finalize-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tmp = dir.join("payload.part");
+        let out = dir.join("payload.bin");
+        tokio::fs::write(&out, b"stale").await.unwrap();
+        tokio::fs::write(&tmp, b"fresh payload").await.unwrap();
+
+        finalize_download(&tmp, &out, 8).await.unwrap();
+
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), b"fresh payload");
+        assert!(!tmp.exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_finalize_download_rejects_short_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "streamlink-download-short-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tmp = dir.join("payload.part");
+        let out = dir.join("payload.bin");
+        tokio::fs::write(&tmp, b"short").await.unwrap();
+
+        let err = finalize_download(&tmp, &out, 8).await.unwrap_err();
+
+        assert!(err.contains("too small"));
+        assert!(!out.exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 
     #[test]
     fn test_firewall_rules_owned_and_scoped() {
